@@ -12,8 +12,9 @@ Nothing is built locally; GitHub Actions builds on every push and uploads `patch
 
 ## Screens
 
-- Search bundles by name, app or package.
-- Filter by format (ReVanced, Morphe, Legacy).
+- A floating bottom bar switches between three tabs: Apps, Bundles and All Patches.
+- Search by name, app or package in each tab.
+- Filter bundles by format (ReVanced, Morphe, Reseam).
 - Open a bundle for its patches with compatible versions; side-by-side on tablets and foldables.
 
 App names come from the registry (`app_name`), not from the package name.
