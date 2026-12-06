@@ -1,6 +1,8 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
 package dev.spin.patchdroid
 
-import android.os.Bundle
+import android.os.Bundle as AndroidBundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -21,13 +23,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.HorizontalFloatingToolbar
@@ -40,7 +42,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBar
-import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
@@ -61,7 +62,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
+    override fun onCreate(savedInstanceState: AndroidBundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { PatchDroidTheme { App() } }
@@ -79,7 +80,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 private fun App() {
     val scope = rememberCoroutineScope()
-    val query = rememberTextFieldState("")
+    var query by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf(Tab.Bundles) }
     var bundles by remember { mutableStateOf<List<Bundle>>(emptyList()) }
     var apps by remember { mutableStateOf<List<CatalogApp>>(emptyList()) }
@@ -94,7 +95,7 @@ private fun App() {
         scope.launch {
             loading = true
             error = null
-            val q = query.text.toString()
+            val q = query
             when (current) {
                 Tab.Bundles -> runCatching { Catalog.search(q) }
                     .onSuccess { bundles = it }
@@ -138,19 +139,14 @@ private fun App() {
     ) { inner ->
         Column(Modifier.fillMaxSize().padding(inner)) {
             SearchBar(
+                query = query,
+                onQueryChange = { query = it },
+                onSearch = { search() },
+                active = false,
+                onActiveChange = {},
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                inputField = {
-                    SearchBarDefaults.InputField(
-                        query = query,
-                        onSearch = { search() },
-                        expanded = false,
-                        onExpandedChange = {},
-                        placeholder = { Text("App, package or bundle") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                    )
-                },
-                expanded = false,
-                onExpandedChange = {},
+                placeholder = { Text("App, package or bundle") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
             ) {}
 
             if (tab == Tab.Bundles) {
