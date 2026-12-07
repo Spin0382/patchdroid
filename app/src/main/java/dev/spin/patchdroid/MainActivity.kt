@@ -1078,7 +1078,7 @@ private fun LoadingList(
                 val shapes = ListItemDefaults.segmentedShapes(index, rows)
                 Surface(
                     modifier = Modifier.fillMaxWidth().height(76.dp),
-                    shape = shapes,
+                    shape = shapes.shape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
                     Row(
