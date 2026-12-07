@@ -299,7 +299,7 @@ private fun App() {
     }
 
     fun loadCurrentTab(
-        next: Tab = tab,
+        next: Tab,
         force: Boolean = false,
         refreshStale: Boolean = false,
         notify: Boolean = false,
@@ -504,7 +504,7 @@ private fun App() {
         loadCurrentTab(tab, refreshStale = false)
     }
 
-    fun search(current: Tab = tab) {
+    fun search(current: Tab) {
         appliedQuery = query
         if (current == Tab.Bundles) open = null
         focusManager.clearFocus()
@@ -553,11 +553,10 @@ private fun App() {
         }
     }
 
-    BackHandler(
-        enabled = patchView != null || appBundle != null || appDetail != null ||
-            (tab == Tab.Bundles && open != null),
-    ) {
-        closeTopDetail()
+    val hasDetail = patchView != null || appBundle != null || appDetail != null ||
+        (tab == Tab.Bundles && open != null)
+    BackHandler(enabled = hasDetail || query.isNotEmpty()) {
+        if (hasDetail) closeTopDetail() else clearQuery()
     }
 
     LaunchedEffect(Unit) { loadCurrentTab(tab, refreshStale = true) }
@@ -660,7 +659,7 @@ private fun App() {
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
                             onSearch = {
-                                search()
+                                search(tab)
                                 focusManager.clearFocus()
                             },
                         ),
