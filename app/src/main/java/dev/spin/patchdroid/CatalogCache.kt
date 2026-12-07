@@ -92,9 +92,9 @@ class CatalogCache(context: Context) {
         }
 
     fun forget(keyPrefix: String) {
-        val kept = prefs.all.filterKeys { !it.startsWith("v2:$keyPrefix:") }
-        prefs.edit().clear().apply()
-        prefs.edit().putAll(kept).apply()
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith("v2:$keyPrefix:") }.forEach(editor::remove)
+        editor.apply()
     }
 
     fun isFresh(savedAt: Long): Boolean =
