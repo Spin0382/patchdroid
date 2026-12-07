@@ -690,8 +690,8 @@ private fun BundlePane(
                     packageLabel != null -> EmptyPanel(
                         icon = Icons.AutoMirrored.Filled.List,
                         title = "No bundles for $packageLabel",
-                        message = "No release in the catalog matches this app. Clear the app filter to see every bundle.",
-                        actionLabel = "Clear app filter",
+                        message = "No release in the catalog matches this app. Clear the filters to see every bundle.",
+                        actionLabel = "Clear filters",
                         action = onClearFilters,
                     )
                     formats.isNotEmpty() -> EmptyPanel(
@@ -834,7 +834,7 @@ private fun AppList(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(apps, key = { _, app -> app.pkg }) { index, app ->
+        itemsIndexed(apps, key = { index, app -> "${app.pkg}:$index" }) { index, app ->
             SegmentedListItem(
                 onClick = { onOpen(app) },
                 shapes = ListItemDefaults.segmentedShapes(index, apps.size),
@@ -888,10 +888,10 @@ private fun BundleList(
     modifier: Modifier,
 ) {
     LazyColumn(
-        modifier,
+        modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(bundles, key = { _, bundle -> bundle.id }) { index, bundle ->
+        itemsIndexed(bundles, key = { index, bundle -> "${bundle.id}:$index" }) { index, bundle ->
             val selected = bundle.id == selectedId
             SegmentedListItem(
                 onClick = { onClick(bundle) },

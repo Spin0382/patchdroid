@@ -1,5 +1,6 @@
 package dev.spin.patchdroid
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -69,6 +70,8 @@ object Catalog {
                     throw IOException("HTTP $code")
                 }
                 return@withContext JSONObject(text)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 last = e
                 if (!retryable || attempt == 2) throw e
