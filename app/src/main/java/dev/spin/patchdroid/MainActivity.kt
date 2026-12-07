@@ -513,7 +513,16 @@ private fun App() {
 
     fun selectTab(next: Tab) {
         if (next == tab) {
-            closeTopDetail()
+            patchView = null
+            appBundle = null
+            appDetail = null
+            if (next == Tab.Bundles) open = null
+            appBundleJob.value?.cancel()
+            appJob.value?.cancel()
+            detailJob.value?.cancel()
+            refreshingAppBundle = false
+            refreshingApp = false
+            refreshingDetail = false
             return
         }
         tab = next
@@ -1202,7 +1211,7 @@ private fun AppDetailPane(
                         )
                         Spacer(Modifier.weight(1f))
                         Text(
-                            formatCount(state.page.total),
+                            formatCount(if (state.page.total > 0) state.page.total else bundles.size),
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1560,7 +1569,7 @@ private fun PatchSupporting(patch: Patch, showContext: Boolean) {
             Text(
                 patch.description,
                 style = MaterialTheme.typography.bodyMedium,
-                maxLines = if (showContext) 2 else 3,
+                maxLines = if (showContext) 1 else 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
