@@ -13,6 +13,20 @@ android {
         targetSdk = 36
         versionCode = 7
         versionName = "0.2.5"
+        // The UI is English only; this drops every other translated string.
+        resourceConfigurations += listOf("en")
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystore = File(rootDir, "keystore.jks")
+            if (keystore.exists()) {
+                storeFile = keystore
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -20,6 +34,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            val keystore = File(rootDir, "keystore.jks")
+            if (keystore.exists()) signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -42,5 +58,4 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.compose.ui)
     implementation(libs.compose.material3)
-    implementation(libs.compose.material.icons)
 }

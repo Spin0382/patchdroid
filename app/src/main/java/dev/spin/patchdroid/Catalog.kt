@@ -102,16 +102,6 @@ object Catalog {
         CatalogPage(items, root.optInt("total", items.size))
     }
 
-    suspend fun bundle(id: String): Bundle? = withContext(Dispatchers.IO) {
-        try {
-            parseBundle(get("/bundles/" + URLEncoder.encode(id, "UTF-8")))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun parseBundle(o: JSONObject): Bundle {
         val source = o.optJSONObject("source")
         val meta = source?.optJSONObject("source_metadatum")
@@ -171,18 +161,6 @@ object Catalog {
             if (cursor == null) return@withContext out
         }
         out
-    }
-
-    // All patches across bundles, for the "All patches" tab.
-    // The /patches shape is read defensively because it has not been verified
-    // against a live response.
-    suspend fun allPatches(query: String): CatalogPage<Patch> = withContext(Dispatchers.IO) {
-        val q = URLEncoder.encode(query, "UTF-8")
-        val root = get("/patches?q=$q&limit=100")
-        val arr = root.optJSONArray("data") ?: root.optJSONArray("rows")
-            ?: return@withContext CatalogPage(emptyList(), 0)
-        val items = parsePatches(arr)
-        CatalogPage(items, root.optInt("total", items.size))
     }
 
     private fun parsePatches(rows: JSONArray): List<Patch> = (0 until rows.length()).map { i ->

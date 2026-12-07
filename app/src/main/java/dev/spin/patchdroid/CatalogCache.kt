@@ -74,21 +74,6 @@ class CatalogCache(context: Context) {
                 .put("isLatest", bundle.isLatest)
         }
 
-    fun patches(query: String): CachedPage<Patch>? = read(key("patches", query)) { root ->
-        val arr = root.optJSONArray("items") ?: JSONArray()
-        (0 until arr.length()).map { i -> decodePatch(arr.getJSONObject(i)) }
-    }
-
-    fun savePatches(query: String, page: CatalogPage<Patch>) = write(key("patches", query), page) { patch ->
-        JSONObject()
-            .put("name", patch.name)
-            .put("app", patch.app)
-            .put("pkg", patch.pkg)
-            .put("versions", patch.versions)
-            .put("description", patch.description)
-            .put("bundleId", patch.bundleId)
-    }
-
     fun detail(bundleId: String, packageName: String?): CachedPage<Patch>? =
         read(key("detail", bundleId, packageName)) { root ->
             val arr = root.optJSONArray("items") ?: JSONArray()
@@ -105,6 +90,12 @@ class CatalogCache(context: Context) {
                 .put("description", patch.description)
                 .put("bundleId", patch.bundleId)
         }
+
+    fun forget(keyPrefix: String) {
+        val kept = prefs.all.filterKeys { !it.startsWith("v2:$keyPrefix:") }
+        prefs.edit().clear().apply()
+        prefs.edit().putAll(kept).apply()
+    }
 
     fun isFresh(savedAt: Long): Boolean =
         System.currentTimeMillis() - savedAt < TTL_MS

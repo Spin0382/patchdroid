@@ -9,6 +9,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -18,8 +22,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.9.3'
-      - run: gradle assembleDebug --no-daemon --stacktrace
+      # The keystore is never committed: it is rebuilt from the secrets below on
+      # every run, then deleted. build.gradle.kts signs only when the file exists.
+      - name: Decode keystore
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$GITHUB_WORKSPACE/keystore.jks"
+      - run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Delete keystore
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/keystore.jks"
       - uses: actions/upload-artifact@v4
         with:
-          name: patchdroid-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: patchdroid-release
+          path: app/build/outputs/apk/release/*.apk

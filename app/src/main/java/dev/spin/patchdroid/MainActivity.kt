@@ -44,7 +44,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
@@ -130,7 +129,6 @@ private val AppIconCache = object : LruCache<String, ImageBitmap>(256) {}
 private enum class Tab(val label: String, val icon: ImageVector) {
     Apps("Apps", Icons.Filled.Home),
     Bundles("Bundles", Icons.AutoMirrored.Filled.List),
-    AllPatches("All patches", Icons.Filled.Build),
 }
 
 private enum class StateTone { Neutral, Error }
@@ -172,10 +170,8 @@ private fun App() {
 
     var appsState by remember { mutableStateOf<Loadable<CatalogApp>>(Loadable.Loading) }
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
-    var patchesState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
     var appsLoadedFor by remember { mutableStateOf<String?>(null) }
     var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
-    var patchesLoadedFor by remember { mutableStateOf<String?>(null) }
 
     var appsOffset by remember { mutableStateOf(0) }
     var appsHasMore by remember { mutableStateOf(false) }
@@ -217,7 +213,9 @@ private fun App() {
             if (cached != null) {
                 setState(Loadable.Ready(cached.page))
                 markLoaded()
-                if (!refreshStale || cache.isFresh(cached.savedAt)) return
+                // Already on screen and still fresh: nothing to fetch. The
+                // refresh button is the only way past this.
+                if (!refreshStale || previousReady || cache.isFresh(cached.savedAt)) return
             } else {
                 setState(Loadable.Loading)
             }
@@ -339,22 +337,6 @@ private fun App() {
         )
     }
 
-    fun loadAllPatches(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
-        val q = appliedQuery
-        if (!force && patchesLoadedFor == q && patchesState is Loadable.Ready) return
-        loadTab(
-            force = force,
-            refreshStale = refreshStale,
-            notify = notify,
-            cached = cache.patches(q),
-            previousReady = patchesState is Loadable.Ready,
-            setState = { patchesState = it },
-            fetch = { Catalog.allPatches(q) },
-            save = { cache.savePatches(q, it) },
-            markLoaded = { patchesLoadedFor = q },
-        )
-    }
-
     fun loadCurrentTab(
         next: Tab,
         force: Boolean = false,
@@ -364,7 +346,6 @@ private fun App() {
         when (next) {
             Tab.Apps -> loadApps(force, refreshStale, notify)
             Tab.Bundles -> loadBundles(force, refreshStale, notify)
-            Tab.AllPatches -> loadAllPatches(force, refreshStale, notify)
         }
     }
 
@@ -374,7 +355,8 @@ private fun App() {
         if (!force) {
             if (cached != null) {
                 appDetailState = Loadable.Ready(cached.page)
-                if (cache.isFresh(cached.savedAt)) return
+                // Already open and still fresh: only the refresh button refetches.
+                if (previous || cache.isFresh(cached.savedAt)) return
             } else {
                 appDetailState = Loadable.Loading
             }
@@ -422,13 +404,19 @@ private fun App() {
         appMode: Boolean,
         force: Boolean = false,
         notify: Boolean = false,
+        reuseLoaded: Boolean = false,
     ) {
         val cached = cache.detail(bundle.id, pkg)
         val previous = if (appMode) appBundleState is Loadable.Ready else detailState is Loadable.Ready
+        // Same bundle coming back on screen: what is in memory is good enough
+        // unless the cache behind it has reached its 6 hours.
+        if (!force && reuseLoaded && previous) {
+            if (cached == null || cache.isFresh(cached.savedAt)) return
+        }
         if (!force) {
             if (cached != null) {
                 if (appMode) appBundleState = Loadable.Ready(cached.page) else detailState = Loadable.Ready(cached.page)
-                if (cache.isFresh(cached.savedAt)) return
+                if (previous || cache.isFresh(cached.savedAt)) return
             } else {
                 if (appMode) appBundleState = Loadable.Loading else detailState = Loadable.Loading
             }
@@ -519,7 +507,9 @@ private fun App() {
         appBundle = bundle
         val pkg = appDetail?.pkg
         appBundleState = cache.detail(bundle.id, pkg)?.let { Loadable.Ready(it.page) } ?: Loadable.Loading
-        loadBundlePatches(bundle, pkg, appMode = true)
+        // Coming back from the patch screen reopens the same bundle: the list is
+        // already in memory, so only a stale cache needs the network again.
+        loadBundlePatches(bundle, pkg, appMode = true, reuseLoaded = true)
     }
 
     fun closeTopDetail() {
@@ -613,10 +603,16 @@ private fun App() {
         refreshingApp = false
         refreshingAppBundle = false
         focusManager.clearFocus()
+        // Clear the field too: appliedQuery is reset above, so the old text
+        // must not come back on the next filter change.
+        query = ""
         loadCurrentTab(next, refreshStale = false)
     }
 
     fun refresh() {
+        // A brand new bundle can still be missing from the cached lists.
+        if (tab == Tab.Apps) cache.forget("apps")
+        if (tab == Tab.Bundles) cache.forget("bundles")
         when {
             patchView != null -> Unit
             appBundle != null -> {
@@ -657,7 +653,6 @@ private fun App() {
             else -> when (tab) {
                 Tab.Apps -> appsStatus(appsState, appliedQuery)
                 Tab.Bundles -> bundlesStatus(bundlesState, appliedQuery, packageLabel, formats, visibleBundles)
-                Tab.AllPatches -> patchesStatus(patchesState, appliedQuery)
             }
         }
         val pageRefreshing = when {
@@ -849,13 +844,6 @@ private fun App() {
                                     )
                                 }
                             }
-                            Tab.AllPatches -> PatchesPane(
-                                state = patchesState,
-                                query = appliedQuery,
-                                onRetry = { loadAllPatches(force = true) },
-                                onClearQuery = { clearQuery() },
-                                onOpenPatch = { patchView = PatchView(it, null) },
-                            )
                         }
                     }
                 }
@@ -866,6 +854,9 @@ private fun App() {
 }
 
 private fun latestBundles(bundles: List<Bundle>): List<Bundle> {
+    // One page of the newest bundles almost never repeats a source while the
+    // list is still short: grouping is skipped so first render stays cheap.
+    if (bundles.size < 100) return bundles
     val best = LinkedHashMap<String, Bundle>()
     for (bundle in bundles) {
         val key = bundle.sourceUrl.ifBlank { bundle.source }.lowercase()
@@ -905,7 +896,6 @@ private fun openUrl(context: Context, url: String) {
 private fun searchHint(tab: Tab): String = when (tab) {
     Tab.Apps -> "Search apps or packages"
     Tab.Bundles -> "Search bundles"
-    Tab.AllPatches -> "Search patches"
 }
 
 private fun appsStatus(state: Loadable<CatalogApp>, query: String): String = when (state) {
@@ -953,27 +943,6 @@ private fun bundlesStatus(
     }
 }
 
-
-private fun patchesStatus(state: Loadable<Patch>, query: String): String = when (state) {
-    Loadable.Loading -> "Contacting catalog…"
-    is Loadable.Failed -> "Catalog unavailable"
-    is Loadable.Ready -> {
-        val page = state.page
-        val count = page.items.size
-        when {
-            count == 0 && query.isBlank() -> "No patches in the index"
-            count == 0 -> "No patches for “$query”"
-            else -> {
-                val loaded = if (page.total > count) {
-                    "${formatCount(count)} of ${countText(page.total, "patch", "patches")}"
-                } else {
-                    countText(count, "patch", "patches")
-                }
-                if (query.isBlank()) loaded else "$loaded for “$query”"
-            }
-        }
-    }
-}
 
 private fun friendlyError(reason: String): String = when {
     reason.startsWith("HTTP 5") -> "The patch registry is temporarily unavailable. Try again in a moment."
@@ -1095,45 +1064,6 @@ private fun AppsPane(
     }
 }
 
-@Composable
-private fun PatchesPane(
-    state: Loadable<Patch>,
-    query: String,
-    onRetry: () -> Unit,
-    onClearQuery: () -> Unit,
-    onOpenPatch: (Patch) -> Unit,
-) {
-    when (state) {
-        Loadable.Loading -> LoadingList(withIcon = false)
-        is Loadable.Failed -> ErrorPanel("Couldn’t load patches", state.reason, onRetry)
-        is Loadable.Ready -> {
-            val patches = state.page.items
-            if (patches.isEmpty()) {
-                val hasQuery = query.isNotBlank()
-                StatePanel(
-                    icon = if (hasQuery) Icons.Filled.Search else Icons.Filled.Info,
-                    title = if (hasQuery) "No patches found" else "No patches yet",
-                    message = if (hasQuery) {
-                        "Nothing matches “$query”. Try another patch name or app."
-                    } else {
-                        "The catalog didn’t return any patches."
-                    },
-                    actionLabel = if (hasQuery) "Clear search" else "Try again",
-                    onAction = if (hasQuery) onClearQuery else onRetry,
-                )
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    PatchFeed(
-                        patches = patches,
-                        showContext = true,
-                        onOpen = onOpenPatch,
-                        modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
-                    )
-                }
-            }
-        }
-    }
-}
 
 @Composable
 private fun BundlePane(
@@ -1254,14 +1184,13 @@ private fun PatchPane(
                     val patches = state.page.items
                     if (patches.isEmpty()) {
                         StatePanel(
-                            icon = Icons.Filled.Build,
+                            icon = Icons.Filled.Info,
                             title = "No patches in this bundle",
                             message = "This release doesn’t list any patches.",
                         )
                     } else {
                         PatchFeed(
                             patches = patches,
-                            showContext = false,
                             onOpen = onOpenPatch,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -1357,13 +1286,8 @@ private fun PatchDetailPane(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
-    var linkedState by remember(patch.bundleId) { mutableStateOf(bundle) }
-    LaunchedEffect(patch.bundleId) {
-        if (linkedState == null && patch.bundleId.isNotBlank()) {
-            linkedState = Catalog.bundle(patch.bundleId)
-        }
-    }
-    val linked = linkedState ?: bundle
+    LaunchedEffect(patch.bundleId) { prefetchRepos() }
+    val linked = bundle
     val repo = linked?.sourceUrl.orEmpty()
     val repoLabel = if (githubRepo(repo) != null) "GitHub" else "Source"
     val morphe = linked?.let { morpheAddUrl(it, patch.pkg) }
@@ -1672,20 +1596,20 @@ private fun BundleAccordionList(
                         )
                     }
                 }
-                if (state is Loadable.Ready && state.page.items.isNotEmpty()) {
-                    itemsIndexed(
-                        state.page.items,
-                        key = { patchIndex, patch -> "${bundle.id}:${patch.name}:$patchIndex" },
-                    ) { _, patch ->
+                val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
+                val keys = buildMap {
+                    rows.forEach { patch -> putIfAbsent(patch, size) }
+                }
+                if (rows.isNotEmpty()) {
+                    itemsIndexed(rows, key = { _, patch -> keys.getValue(patch) }) { _, patch ->
                         PatchRow(
                             patch = patch,
-                            showApp = appName == null,
                             onClick = { onOpenPatch(patch) },
                             modifier = Modifier.padding(vertical = 1.dp),
                         )
                     }
                 }
-                item(key = "gap:${bundle.id}") { Spacer(Modifier.height(SegmentGap)) }
+                item { Spacer(Modifier.height(SegmentGap)) }
             }
         }
     }
@@ -1782,7 +1706,6 @@ private fun BundleActions(bundle: Bundle, pkg: String) {
 @Composable
 private fun PatchRow(
     patch: Patch,
-    showApp: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1808,7 +1731,7 @@ private fun PatchRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (showApp && patch.app.isNotBlank()) {
+            if (patch.app.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     patch.app,
@@ -1831,7 +1754,7 @@ private fun BundleList(
         modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(bundles, key = { index, bundle -> "${bundle.id}:$index" }) { index, bundle ->
+        itemsIndexed(bundles, key = { _, bundle -> bundle.id }) { index, bundle ->
             val selected = bundle.id == selectedId
             SegmentedListItem(
                 onClick = { onClick(bundle) },
@@ -1891,7 +1814,6 @@ private fun BundleList(
 @Composable
 private fun PatchFeed(
     patches: List<Patch>,
-    showContext: Boolean,
     onOpen: (Patch) -> Unit,
     modifier: Modifier,
 ) {
@@ -1899,14 +1821,15 @@ private fun PatchFeed(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(patches, key = { index, patch -> patch.pkg + ":" + patch.name + ":" + index }) { index, patch ->
+        // Index in the key: a bundle lists one patch name once per app.
+        itemsIndexed(patches, key = { index, patch -> index.toString() }) { index, patch ->
             SegmentedListItem(
                 onClick = { onOpen(patch) },
                 shapes = ListItemDefaults.segmentedShapes(index, patches.size),
                 colors = ListItemDefaults.segmentedColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 ),
-                supportingContent = { PatchSupporting(patch, showContext) },
+                supportingContent = { PatchSupporting(patch) },
             ) {
                 Text(
                     patch.name,
@@ -1922,9 +1845,9 @@ private fun PatchFeed(
 }
 
 @Composable
-private fun PatchSupporting(patch: Patch, showContext: Boolean) {
+private fun PatchSupporting(patch: Patch) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (showContext && (patch.app.isNotEmpty() || patch.pkg.isNotEmpty())) {
+        if (patch.app.isNotEmpty() || patch.pkg.isNotEmpty()) {
             Text(
                 if (patch.app.isNotEmpty()) patch.app + " · " + patch.pkg else patch.pkg,
                 fontFamily = FontFamily.Monospace,
@@ -1938,7 +1861,7 @@ private fun PatchSupporting(patch: Patch, showContext: Boolean) {
             Text(
                 patch.description,
                 style = MaterialTheme.typography.bodyMedium,
-                maxLines = if (showContext) 1 else 2,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -2224,6 +2147,15 @@ private fun AppIcon(
     }
 }
 
+/**
+ * "Add to Morphe" needs the repo URL, and the minimal patch rows leave it out.
+ * One small background read of the newest bundles fills the cache the user's
+ * next taps will need, so a patch screen rarely waits for it.
+ */
+private suspend fun prefetchRepos() {
+    withContext(Dispatchers.IO) { runCatching { Catalog.search("") } }
+}
+
 private fun downloadIcon(raw: String): ImageBitmap? {
     val connection = try {
         (URL(raw).openConnection() as HttpURLConnection).apply {
@@ -2236,28 +2168,24 @@ private fun downloadIcon(raw: String): ImageBitmap? {
     }
     return try {
         val original = connection.inputStream.use { BitmapFactory.decodeStream(it) } ?: return null
-        val side = minOf(original.width, original.height)
-        val square = if (original.width == original.height) {
-            original
-        } else {
-            val cropped = Bitmap.createBitmap(
-                original,
-                (original.width - side) / 2,
-                (original.height - side) / 2,
-                side,
-                side,
-            )
+        try {
+            // One pass: no crop rectangle to place wrong when EXIF rotation
+            // swaps width and height. Fractional values keep the aspect ratio.
+            val scaled = if (maxOf(original.width, original.height) > 128) {
+                val factor = 128f / maxOf(original.width, original.height)
+                Bitmap.createScaledBitmap(
+                    original,
+                    maxOf(1, (original.width * factor).toInt()),
+                    maxOf(1, (original.height * factor).toInt()),
+                    true,
+                )
+            } else {
+                original
+            }
+            scaled.asImageBitmap()
+        } finally {
             original.recycle()
-            cropped
         }
-        val scaled = if (side > 128) {
-            val result = Bitmap.createScaledBitmap(square, 128, 128, true)
-            square.recycle()
-            result
-        } else {
-            square
-        }
-        scaled.asImageBitmap()
     } catch (_: Exception) {
         null
     } finally {
