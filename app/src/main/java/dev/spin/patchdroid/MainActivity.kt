@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RectangleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -88,6 +89,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -104,6 +106,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -854,9 +857,6 @@ private fun App() {
 }
 
 private fun latestBundles(bundles: List<Bundle>): List<Bundle> {
-    // One page of the newest bundles almost never repeats a source while the
-    // list is still short: grouping is skipped so first render stays cheap.
-    if (bundles.size < 100) return bundles
     val best = LinkedHashMap<String, Bundle>()
     for (bundle in bundles) {
         val key = bundle.sourceUrl.ifBlank { bundle.source }.lowercase()
@@ -1136,7 +1136,6 @@ private fun BundlePane(
                     state = patches,
                     refreshing = refreshingPatches,
                     pkg = pkg,
-                    appName = null,
                     onToggle = onOpen,
                     onRetry = onRetryPatches,
                     onOpenPatch = onOpenPatch,
@@ -1217,35 +1216,6 @@ private fun AppDetailPane(
     val bundles = (state as? Loadable.Ready)?.page?.items.orEmpty()
     val latest = latestBundles(bundles)
     Column(modifier.fillMaxSize()) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AppIcon(app.name, app.iconUrl, size = 56.dp, corner = 18.dp)
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        countText(app.patchCount, "patch", "patches"),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        app.pkg,
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
         when (state) {
             Loadable.Loading -> LoadingList(withIcon = false, modifier = Modifier.weight(1f))
             is Loadable.Failed -> ErrorPanel(
@@ -1268,7 +1238,6 @@ private fun AppDetailPane(
                     state = patches,
                     refreshing = refreshingPatches,
                     pkg = app.pkg,
-                    appName = app.name,
                     onToggle = onToggleBundle,
                     onRetry = onRetryPatches,
                     onOpenPatch = onOpenPatch,
@@ -1286,7 +1255,6 @@ private fun PatchDetailPane(
     modifier: Modifier,
 ) {
     val context = LocalContext.current
-    LaunchedEffect(patch.bundleId) { prefetchRepos() }
     val linked = bundle
     val repo = linked?.sourceUrl.orEmpty()
     val repoLabel = if (githubRepo(repo) != null) "GitHub" else "Source"
@@ -1536,12 +1504,13 @@ private fun BundleAccordionList(
     state: Loadable<Patch>,
     refreshing: Boolean,
     pkg: String,
-    appName: String?,
     onToggle: (Bundle) -> Unit,
     onRetry: () -> Unit,
     onOpenPatch: (Patch) -> Unit,
     modifier: Modifier,
 ) {
+    val topShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+    val bottomShape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -1552,7 +1521,9 @@ private fun BundleAccordionList(
                 Column {
                     SegmentedListItem(
                         onClick = { onToggle(bundle) },
-                        shapes = ListItemDefaults.segmentedShapes(index, bundles.size),
+                        // Expanded, only the top corners stay round so the
+                        // content below reads as one card, not a second one.
+                        shapes = if (expanded) topShape else ListItemDefaults.segmentedShapes(index, bundles.size),
                         colors = ListItemDefaults.segmentedColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ),
@@ -1584,30 +1555,27 @@ private fun BundleAccordionList(
                 }
             }
             if (expanded) {
-                item(key = "expansion:${bundle.id}") {
-                    Box(Modifier.padding(top = 6.dp)) {
-                        BundleExpansion(
-                            bundle = bundle,
-                            state = state,
-                            refreshing = refreshing,
-                            pkg = pkg,
-                            appName = appName,
-                            onRetry = onRetry,
-                        )
-                    }
-                }
                 val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
                 val keys = buildMap {
                     rows.forEach { patch -> putIfAbsent(patch, size) }
                 }
-                if (rows.isNotEmpty()) {
-                    itemsIndexed(rows, key = { _, patch -> keys.getValue(patch) }) { _, patch ->
-                        PatchRow(
-                            patch = patch,
-                            onClick = { onOpenPatch(patch) },
-                            modifier = Modifier.padding(vertical = 1.dp),
-                        )
-                    }
+                item(key = "expansion:${bundle.id}") {
+                    BundleExpansion(
+                        bundle = bundle,
+                        state = state,
+                        refreshing = refreshing,
+                        pkg = pkg,
+                        onRetry = onRetry,
+                        bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+                    )
+                }
+                itemsIndexed(rows, key = { _, patch -> keys.getValue(patch) }) { i, patch ->
+                    PatchRow(
+                        patch = patch,
+                        showApp = pkg.isBlank(),
+                        shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
+                        onClick = { onOpenPatch(patch) },
+                    )
                 }
                 item { Spacer(Modifier.height(SegmentGap)) }
             }
@@ -1621,52 +1589,57 @@ private fun BundleExpansion(
     state: Loadable<Patch>,
     refreshing: Boolean,
     pkg: String,
-    appName: String?,
     onRetry: () -> Unit,
+    bottomShape: Shape,
 ) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = bottomShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            BundleActions(bundle = bundle, pkg = pkg)
-            if (refreshing) {
-                Spacer(Modifier.height(12.dp))
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            when (state) {
-                Loadable.Loading -> {
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        "Loading patches…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                is Loadable.Failed -> {
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        friendlyError(state.reason),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    TextButton(onClick = onRetry) { Text("Try again") }
-                }
-                is Loadable.Ready -> {
-                    val patches = state.page.items
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                Modifier.padding(horizontal = 20.dp),
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                BundleActions(bundle = bundle, pkg = pkg)
+                if (refreshing) {
                     Spacer(Modifier.height(12.dp))
-                    Text(
-                        countText(patches.size, "patch", "patches") +
-                            if (appName != null) " for $appName" else "",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (patches.isEmpty()) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                when (state) {
+                    Loadable.Loading -> {
                         Spacer(Modifier.height(14.dp))
                         Text(
-                            "This bundle has no patches for this app.",
+                            "Loading patches…",
                             style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    is Loadable.Failed -> {
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            friendlyError(state.reason),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = onRetry) { Text("Try again") }
+                    }
+                    is Loadable.Ready -> {
+                        val patches = state.page.items
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            countText(patches.size, "patch", "patches"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (patches.isEmpty()) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                "This bundle has no patches for this app.",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
                     }
                 }
             }
@@ -1706,38 +1679,44 @@ private fun BundleActions(bundle: Bundle, pkg: String) {
 @Composable
 private fun PatchRow(
     patch: Patch,
+    showApp: Boolean,
+    shape: Shape,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     Surface(
         onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Text(
-                patch.name,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                Modifier.padding(horizontal = 20.dp),
+                color = MaterialTheme.colorScheme.outlineVariant,
             )
-            if (patch.description.isNotBlank()) {
-                Spacer(Modifier.height(2.dp))
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(
-                    patch.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    patch.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                 )
-            }
-            if (patch.app.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    patch.app,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (patch.description.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        patch.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (showApp && patch.app.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        patch.app,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
@@ -2114,9 +2093,11 @@ private fun AppIcon(
     var bitmap by remember(url) { mutableStateOf(AppIconCache.get(url)) }
     LaunchedEffect(url) {
         if (bitmap == null && url.isNotBlank()) {
-            val loaded = withContext(Dispatchers.IO) { downloadIcon(url) }
-            if (loaded != null) AppIconCache.put(url, loaded)
-            bitmap = loaded
+            // Finish and cache the download even if the row leaves the screen
+            // mid-flight, so scrolling back never restarts it.
+            bitmap = withContext(Dispatchers.IO + NonCancellable) {
+                downloadIcon(url)?.also { AppIconCache.put(url, it) }
+            }
         }
     }
     Surface(
@@ -2147,15 +2128,6 @@ private fun AppIcon(
     }
 }
 
-/**
- * "Add to Morphe" needs the repo URL, and the minimal patch rows leave it out.
- * One small background read of the newest bundles fills the cache the user's
- * next taps will need, so a patch screen rarely waits for it.
- */
-private suspend fun prefetchRepos() {
-    withContext(Dispatchers.IO) { runCatching { Catalog.search("") } }
-}
-
 private fun downloadIcon(raw: String): ImageBitmap? {
     val connection = try {
         (URL(raw).openConnection() as HttpURLConnection).apply {
@@ -2168,24 +2140,24 @@ private fun downloadIcon(raw: String): ImageBitmap? {
     }
     return try {
         val original = connection.inputStream.use { BitmapFactory.decodeStream(it) } ?: return null
-        try {
-            // One pass: no crop rectangle to place wrong when EXIF rotation
-            // swaps width and height. Fractional values keep the aspect ratio.
-            val scaled = if (maxOf(original.width, original.height) > 128) {
-                val factor = 128f / maxOf(original.width, original.height)
-                Bitmap.createScaledBitmap(
-                    original,
-                    maxOf(1, (original.width * factor).toInt()),
-                    maxOf(1, (original.height * factor).toInt()),
-                    true,
-                )
-            } else {
-                original
-            }
-            scaled.asImageBitmap()
-        } finally {
-            original.recycle()
+        // One pass: no crop rectangle to place wrong when EXIF rotation
+        // swaps width and height. Fractional values keep the aspect ratio.
+        val scaled = if (maxOf(original.width, original.height) > 128) {
+            val factor = 128f / maxOf(original.width, original.height)
+            Bitmap.createScaledBitmap(
+                original,
+                maxOf(1, (original.width * factor).toInt()),
+                maxOf(1, (original.height * factor).toInt()),
+                true,
+            )
+        } else {
+            original
         }
+        val image = scaled.asImageBitmap()
+        // Icons already at 128 px or less are returned as-is; recycling that
+        // bitmap would crash the next draw.
+        if (scaled !== original) original.recycle()
+        image
     } catch (_: Exception) {
         null
     } finally {
