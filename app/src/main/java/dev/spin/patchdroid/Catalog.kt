@@ -1,9 +1,11 @@
 package dev.spin.patchdroid
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -30,6 +32,12 @@ data class CatalogApp(
     val name: String,
     val patchCount: Int,
     val bundleCount: Int,
+    val iconUrl: String,
+)
+
+data class CatalogPage<T>(
+    val items: List<T>,
+    val total: Int = items.size,
 )
 
 object Catalog {
@@ -37,33 +45,53 @@ object Catalog {
 
     private var generation: String? = null
 
-    private fun get(path: String): JSONObject {
-        val conn = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "patchdroid/0.1")
+    /**
+     * The registry answers 503 while its upstream cache refreshes, which is
+     * often enough that one failed request used to leave the whole UI empty.
+     * Retry 5xx and connection failures a couple of times before surfacing it.
+     */
+    private suspend fun get(path: String): JSONObject = withContext(Dispatchers.IO) {
+        var last: Exception? = null
+        for (attempt in 0 until 3) {
+            val conn = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "patchdroid/0.2")
+            }
+            var retryable = true
+            try {
+                val code = conn.responseCode
+                val text = (if (code < 400) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+                if (code >= 400) {
+                    retryable = code >= 500
+                    throw IOException("HTTP $code")
+                }
+                return@withContext JSONObject(text)
+            } catch (e: Exception) {
+                last = e
+                if (!retryable || attempt == 2) throw e
+            } finally {
+                conn.disconnect()
+            }
+            delay(700L * (attempt + 1))
         }
-        try {
-            val code = conn.responseCode
-            val text = (if (code < 400) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code >= 400) error("HTTP $code")
-            return JSONObject(text)
-        } finally {
-            conn.disconnect()
-        }
+        throw last ?: IOException("HTTP 503")
     }
 
     private suspend fun generation(): String = withContext(Dispatchers.IO) {
         generation ?: get("/health").getString("generation").also { generation = it }
     }
 
-    suspend fun search(query: String): List<Bundle> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, packageName: String? = null): CatalogPage<Bundle> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
-        val root = get("/bundles?q=$q&limit=100&sort=created_at&order=desc")
-        val arr = root.optJSONArray("data") ?: return@withContext emptyList()
-        (0 until arr.length()).map { i ->
+        val pkg = packageName?.takeIf { it.isNotBlank() }
+            ?.let { "&package=" + URLEncoder.encode(it, "UTF-8") }
+            .orEmpty()
+        val root = get("/bundles?q=$q$pkg&limit=100&sort=created_at&order=desc")
+        val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
+        val items = (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             Bundle(
                 id = o.optString("id"),
@@ -75,21 +103,24 @@ object Catalog {
                 created = o.optString("created_at").take(10),
             )
         }
+        CatalogPage(items, root.optInt("total", items.size))
     }
 
-    suspend fun apps(query: String): List<CatalogApp> = withContext(Dispatchers.IO) {
+    suspend fun apps(query: String): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
         val root = get("/apps?q=$q&channel=latest&limit=100&sort=patch_count&order=desc")
-        val arr = root.optJSONArray("data") ?: return@withContext emptyList()
-        (0 until arr.length()).map { i ->
+        val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
+        val items = (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             CatalogApp(
                 pkg = o.optString("package_name"),
                 name = o.optString("app_name").ifEmpty { o.optString("package_name") },
                 patchCount = o.optInt("patch_count"),
                 bundleCount = o.optInt("bundle_count"),
+                iconUrl = o.optString("icon_url"),
             )
         }
+        CatalogPage(items, root.optInt("total", items.size))
     }
 
     suspend fun patches(bundleId: String): List<Patch> = withContext(Dispatchers.IO) {
@@ -107,14 +138,16 @@ object Catalog {
         out
     }
 
-    // All patches across bundles, for the "All Patches" tab.
-    // Uses the same endpoint without bundle_id filter; the /patches shape is
-    // read defensively because it has not been verified against a live response.
-    suspend fun allPatches(query: String): List<Patch> = withContext(Dispatchers.IO) {
+    // All patches across bundles, for the "All patches" tab.
+    // The /patches shape is read defensively because it has not been verified
+    // against a live response.
+    suspend fun allPatches(query: String): CatalogPage<Patch> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
         val root = get("/patches?q=$q&limit=100")
-        val arr = root.optJSONArray("data") ?: root.optJSONArray("rows") ?: return@withContext emptyList()
-        parsePatches(arr)
+        val arr = root.optJSONArray("data") ?: root.optJSONArray("rows")
+            ?: return@withContext CatalogPage(emptyList(), 0)
+        val items = parsePatches(arr)
+        CatalogPage(items, root.optInt("total", items.size))
     }
 
     private fun parsePatches(rows: JSONArray): List<Patch> = (0 until rows.length()).map { i ->
