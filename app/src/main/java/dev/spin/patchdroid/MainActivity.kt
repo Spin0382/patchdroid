@@ -1670,6 +1670,7 @@ private fun BundleActions(bundle: Bundle, pkg: String) {
             FilledTonalButton(
                 onClick = { openUrl(context, repo) },
                 modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
                 Text(if (githubRepo(repo) != null) "GitHub" else "Source", maxLines = 1)
             }
@@ -1678,6 +1679,7 @@ private fun BundleActions(bundle: Bundle, pkg: String) {
             Button(
                 onClick = { openUrl(context, morphe) },
                 modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp),
             ) {
                 Text("Add to Morphe", maxLines = 1)
             }
