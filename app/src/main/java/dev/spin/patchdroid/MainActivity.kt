@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 
 package dev.spin.patchdroid
 
@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,35 +14,35 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBar
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,11 +76,15 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     AllPatches("All Patches", Icons.Filled.Build),
 }
 
+// Space kept clear above the floating toolbar so the last row stays reachable.
+private val ToolbarClearance = 104.dp
+private val SegmentGap = 2.dp
+
 @Composable
 private fun App() {
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
-    var tab by rememberSaveable { mutableStateOf(Tab.Bundles) }
+    var tab by rememberSaveable { mutableStateOf(Tab.Apps) }
     var bundles by remember { mutableStateOf<List<Bundle>>(emptyList()) }
     var apps by remember { mutableStateOf<List<CatalogApp>>(emptyList()) }
     var allPatches by remember { mutableStateOf<List<Patch>>(emptyList()) }
@@ -130,11 +133,26 @@ private fun App() {
         formats.isEmpty() || formats.any { f -> b.format.startsWith(f) }
     }
 
+    val count = when (tab) {
+        Tab.Apps -> apps.size
+        Tab.Bundles -> bundles.size
+        Tab.AllPatches -> allPatches.size
+    }
+    val subtitle = when (tab) {
+        Tab.Apps -> "$count apps"
+        Tab.Bundles -> "$count bundles"
+        Tab.AllPatches -> "$count patches"
+    }
+
     Scaffold(
         topBar = {
-            MediumFlexibleTopAppBar(title = {
-                Text("Patches")
-            })
+            MediumFlexibleTopAppBar(
+                title = { Text("Patches") },
+                subtitle = { Text(subtitle) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
         },
     ) { inner ->
         Column(Modifier.fillMaxSize().padding(inner)) {
@@ -150,43 +168,45 @@ private fun App() {
             ) {}
 
             if (tab == Tab.Bundles) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FORMATS.forEach { f ->
-                        FilterChip(
-                            selected = formats.contains(f),
-                            onClick = {
-                                formats = if (formats.contains(f)) formats - f else formats + f
-                            },
-                            label = { Text(f) },
-                        )
-                    }
-                }
+                FormatFilter(
+                    selected = formats,
+                    onToggle = { f -> formats = if (f in formats) formats - f else formats + f },
+                )
             }
 
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (loading) {
+                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                    LoadingIndicator(Modifier.size(48.dp))
+                }
+            }
 
             error?.let {
                 Text(
                     text = "Could not load the catalog. Search again to retry.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
 
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth >= 720.dp
                 when (tab) {
-                    Tab.Apps -> AppList(apps, emptyText = "No apps match this search.", Modifier.fillMaxSize())
-                    Tab.AllPatches -> PatchFeed(allPatches, emptyText = "No patches match this search.", Modifier.fillMaxSize())
+                    Tab.Apps -> AppList(apps, "No apps match this search.", Modifier.fillMaxSize())
+                    Tab.AllPatches -> PatchFeed(
+                        if (error == null) allPatches else emptyList(),
+                        "No patches match this search.",
+                        Modifier.fillMaxSize(),
+                    )
                     Tab.Bundles -> if (wide) {
                         Row(Modifier.fillMaxSize()) {
-                            BundleList(visible, "No bundles match these filters.", open?.id, Modifier.weight(0.45f)) { openBundle(it) }
-                            HorizontalDivider(Modifier.fillMaxHeight().width(1.dp))
-                            PatchList(open, patches, wide = true, Modifier.weight(0.55f))
+                            BundleList(
+                                visible,
+                                "No bundles match these filters.",
+                                open?.id,
+                                Modifier.weight(0.42f),
+                            ) { openBundle(it) }
+                            PatchList(open, patches, wide = true, Modifier.weight(0.58f))
                         }
                     } else if (open == null) {
                         BundleList(visible, "No bundles match these filters.", null, Modifier.fillMaxSize()) { openBundle(it) }
@@ -225,15 +245,43 @@ private fun App() {
 }
 
 @Composable
+private fun FormatFilter(selected: Set<String>, onToggle: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+    ) {
+        FORMATS.forEachIndexed { index, f ->
+            ToggleButton(
+                checked = f in selected,
+                onCheckedChange = { onToggle(f) },
+                shapes = when (index) {
+                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    FORMATS.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                },
+                modifier = Modifier.weight(1f),
+            ) { Text(f) }
+        }
+    }
+}
+
+@Composable
 private fun AppList(apps: List<CatalogApp>, emptyText: String, modifier: Modifier) {
     if (apps.isEmpty()) {
         EmptyState(emptyText, modifier)
         return
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp)) {
-        items(apps, key = { it.pkg }) { a ->
-            ListItem(
-                headlineContent = { Text(a.name, fontWeight = FontWeight.SemiBold) },
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ToolbarClearance),
+    ) {
+        itemsIndexed(apps, key = { _, a -> a.pkg }) { index, a ->
+            SegmentedListItem(
+                onClick = {},
+                shapes = ListItemDefaults.segmentedShapes(index, apps.size),
+                colors = ListItemDefaults.segmentedColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
                 supportingContent = {
                     Text(
                         a.pkg,
@@ -245,12 +293,15 @@ private fun AppList(apps: List<CatalogApp>, emptyText: String, modifier: Modifie
                 },
                 trailingContent = {
                     Text(
-                        "${a.patchCount} patches · ${a.bundleCount} bundles",
-                        style = MaterialTheme.typography.labelSmall,
+                        "${a.patchCount} patches",
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 },
-            )
+            ) {
+                Text(a.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(SegmentGap))
         }
     }
 }
@@ -261,14 +312,60 @@ private fun PatchFeed(patches: List<Patch>, emptyText: String, modifier: Modifie
         EmptyState(emptyText, modifier)
         return
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp)) {
-        items(patches) { p -> PatchRow(p) }
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ToolbarClearance),
+    ) {
+        itemsIndexed(patches) { index, p ->
+            SegmentedListItem(
+                onClick = {},
+                shapes = ListItemDefaults.segmentedShapes(index, patches.size),
+                colors = ListItemDefaults.segmentedColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+                supportingContent = { PatchSupporting(p) },
+                trailingContent = {
+                    Text(
+                        p.versions,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+            ) {
+                Text(p.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(SegmentGap))
+        }
+    }
+}
+
+@Composable
+private fun PatchSupporting(p: Patch) {
+    Column {
+        if (p.app.isNotEmpty()) {
+            Text(
+                "${p.app}  ·  ${p.pkg}",
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (p.description.isNotEmpty()) {
+            Text(
+                p.description,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
 private fun EmptyState(text: String, modifier: Modifier) {
-    Box(modifier, contentAlignment = Alignment.Center) {
+    Box(modifier.padding(bottom = ToolbarClearance), contentAlignment = Alignment.Center) {
         Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -285,10 +382,21 @@ private fun BundleList(
         EmptyState(emptyText, modifier)
         return
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp)) {
-        items(bundles, key = { it.id }) { b ->
-            ListItem(
-                headlineContent = { Text(b.source, fontWeight = FontWeight.SemiBold) },
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ToolbarClearance),
+    ) {
+        itemsIndexed(bundles, key = { _, b -> b.id }) { index, b ->
+            SegmentedListItem(
+                onClick = { onClick(b) },
+                shapes = ListItemDefaults.segmentedShapes(index, bundles.size),
+                colors = ListItemDefaults.segmentedColors(
+                    containerColor = if (b.id == selectedId) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                ),
                 supportingContent = {
                     Text(
                         text = "${b.format}  ·  ${b.patches} patches  ·  ${b.created}",
@@ -301,11 +409,10 @@ private fun BundleList(
                 trailingContent = {
                     Text(b.version, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
                 },
-                colors = if (b.id == selectedId)
-                    ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-                else ListItemDefaults.colors(),
-                modifier = Modifier.clickable { onClick(b) },
-            )
+            ) {
+                Text(b.source, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(SegmentGap))
         }
     }
 }
@@ -342,48 +449,31 @@ private fun PatchList(
                 )
             }
         }
-        HorizontalDivider()
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-            items(patches) { p -> PatchRow(p) }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ToolbarClearance),
+        ) {
+            itemsIndexed(patches) { index, p ->
+                SegmentedListItem(
+                    onClick = {},
+                    shapes = ListItemDefaults.segmentedShapes(index, patches.size),
+                    colors = ListItemDefaults.segmentedColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ),
+                    supportingContent = { PatchSupporting(p) },
+                    trailingContent = {
+                        Text(
+                            p.versions,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                ) {
+                    Text(p.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.height(SegmentGap))
+            }
         }
-    }
-}
-
-@Composable
-private fun PatchRow(p: Patch) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                p.name,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                p.versions,
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (p.app.isNotEmpty()) {
-            Text(
-                "${p.app}  ·  ${p.pkg}",
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (p.description.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
-            Text(p.description, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        }
-        Spacer(Modifier.height(8.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
     }
 }

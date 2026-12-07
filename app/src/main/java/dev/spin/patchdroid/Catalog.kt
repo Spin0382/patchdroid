@@ -79,7 +79,7 @@ object Catalog {
 
     suspend fun apps(query: String): List<CatalogApp> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
-        val root = get("/apps?q=$q&limit=100&sort=patch_count&order=desc")
+        val root = get("/apps?q=$q&channel=latest&limit=100&sort=patch_count&order=desc")
         val arr = root.optJSONArray("data") ?: return@withContext emptyList()
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
