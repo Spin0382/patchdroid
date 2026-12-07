@@ -5,7 +5,9 @@
 
     <application
         android:allowBackup="true"
-        android:label="Patches"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Patch Explorer"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity

@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +35,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
@@ -58,11 +60,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SearchBar
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -81,8 +85,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -108,6 +115,7 @@ private val FORMATS = listOf("ReVanced", "Morphe", "Reseam")
 private val PageMaxWidth = 880.dp
 private val DetailBreakpoint = 720.dp
 private val SegmentGap = 2.dp
+private const val UPDATE_FAILED = "Couldn’t update. Showing saved data."
 private val AppIconCache = object : LruCache<String, ImageBitmap>(48) {}
 
 private enum class Tab(val label: String, val icon: ImageVector) {
@@ -132,87 +140,337 @@ private data class EmptyPanel(
     val action: () -> Unit,
 )
 
+private data class PatchView(val patch: Patch, val bundle: Bundle?)
+
 @Composable
 private fun App() {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val cache = remember(context) { CatalogCache(context.applicationContext) }
+    val focusManager = LocalFocusManager.current
+    val snackbar = remember { SnackbarHostState() }
+
     var query by rememberSaveable { mutableStateOf("") }
     var appliedQuery by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf(Tab.Apps) }
-    var searchActive by remember { mutableStateOf(false) }
     var packageFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var packageLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var formats by remember { mutableStateOf(setOf<String>()) }
+
     var open by remember { mutableStateOf<Bundle?>(null) }
     var detailPackage by remember { mutableStateOf<String?>(null) }
+    var detailState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
+
     var appsState by remember { mutableStateOf<Loadable<CatalogApp>>(Loadable.Loading) }
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
     var patchesState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
-    var detailState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
+    var appsLoadedFor by remember { mutableStateOf<String?>(null) }
+    var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
+    var patchesLoadedFor by remember { mutableStateOf<String?>(null) }
+
+    var appDetail by remember { mutableStateOf<CatalogApp?>(null) }
+    var appDetailState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
+    var appBundle by remember { mutableStateOf<Bundle?>(null) }
+    var appBundleState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
+    var patchView by remember { mutableStateOf<PatchView?>(null) }
+
+    var refreshingTab by remember { mutableStateOf(false) }
+    var refreshingDetail by remember { mutableStateOf(false) }
+    var refreshingApp by remember { mutableStateOf(false) }
+    var refreshingAppBundle by remember { mutableStateOf(false) }
+
     var searchGeneration by remember { mutableStateOf(0) }
+    var detailGeneration by remember { mutableStateOf(0) }
+    var appGeneration by remember { mutableStateOf(0) }
+    var appBundleGeneration by remember { mutableStateOf(0) }
     val searchJob = remember { mutableStateOf<Job?>(null) }
     val detailJob = remember { mutableStateOf<Job?>(null) }
+    val appJob = remember { mutableStateOf<Job?>(null) }
+    val appBundleJob = remember { mutableStateOf<Job?>(null) }
 
-    fun search(current: Tab = tab) {
-        searchJob.value?.cancel()
-        searchGeneration++
-        val generation = searchGeneration
-        val q = query
-        val packageName = packageFilter
-        appliedQuery = q
-        if (current == Tab.Bundles) open = null
-        when (current) {
-            Tab.Apps -> appsState = Loadable.Loading
-            Tab.Bundles -> bundlesState = Loadable.Loading
-            Tab.AllPatches -> patchesState = Loadable.Loading
+    fun <T> loadTab(
+        force: Boolean,
+        refreshStale: Boolean,
+        notify: Boolean,
+        cached: CachedPage<T>?,
+        previousReady: Boolean,
+        setState: (Loadable<T>) -> Unit,
+        fetch: suspend () -> CatalogPage<T>,
+        save: (CatalogPage<T>) -> Unit,
+        markLoaded: () -> Unit,
+    ) {
+        if (!force) {
+            if (cached != null) {
+                setState(Loadable.Ready(cached.page))
+                markLoaded()
+                if (!refreshStale || cache.isFresh(cached.savedAt)) return
+            } else {
+                setState(Loadable.Loading)
+            }
+        } else if (!previousReady) {
+            if (cached != null) {
+                setState(Loadable.Ready(cached.page))
+                markLoaded()
+            } else {
+                setState(Loadable.Loading)
+            }
         }
+
+        searchJob.value?.cancel()
+        searchGeneration += 1
+        val generation = searchGeneration
+        refreshingTab = true
         searchJob.value = scope.launch {
             try {
-                when (current) {
-                    Tab.Apps -> {
-                        val page = Catalog.apps(q)
-                        if (isActive && generation == searchGeneration) appsState = Loadable.Ready(page)
-                    }
-                    Tab.Bundles -> {
-                        val page = Catalog.search(q, packageName)
-                        if (isActive && generation == searchGeneration) bundlesState = Loadable.Ready(page)
-                    }
-                    Tab.AllPatches -> {
-                        val page = Catalog.allPatches(q)
-                        if (isActive && generation == searchGeneration) patchesState = Loadable.Ready(page)
-                    }
+                val page = fetch()
+                if (isActive && generation == searchGeneration) {
+                    setState(Loadable.Ready(page))
+                    markLoaded()
+                    save(page)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (isActive && generation == searchGeneration) {
-                    val failed = Loadable.Failed(e.message ?: "unknown error")
-                    when (current) {
-                        Tab.Apps -> appsState = failed
-                        Tab.Bundles -> bundlesState = failed
-                        Tab.AllPatches -> patchesState = failed
+                    if (force && previousReady) {
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else if (cached != null) {
+                        setState(Loadable.Ready(cached.page))
+                        markLoaded()
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else {
+                        setState(Loadable.Failed(e.message ?: "unknown error"))
                     }
+                }
+            } finally {
+                if (isActive) refreshingTab = false
+            }
+        }
+    }
+
+    fun loadApps(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
+        val q = appliedQuery
+        if (!force && appsLoadedFor == q && appsState is Loadable.Ready) return
+        loadTab(
+            force = force,
+            refreshStale = refreshStale,
+            notify = notify,
+            cached = cache.apps(q),
+            previousReady = appsState is Loadable.Ready,
+            setState = { appsState = it },
+            fetch = { Catalog.apps(q) },
+            save = { cache.saveApps(q, it) },
+            markLoaded = { appsLoadedFor = q },
+        )
+    }
+
+    fun loadBundles(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
+        val q = appliedQuery
+        val pkg = packageFilter
+        val key = q + "|" + (pkg ?: "")
+        if (!force && bundlesLoadedFor == key && bundlesState is Loadable.Ready) return
+        loadTab(
+            force = force,
+            refreshStale = refreshStale,
+            notify = notify,
+            cached = cache.bundles(q, pkg),
+            previousReady = bundlesState is Loadable.Ready,
+            setState = { bundlesState = it },
+            fetch = { Catalog.search(q, pkg) },
+            save = { cache.saveBundles(q, pkg, it) },
+            markLoaded = { bundlesLoadedFor = key },
+        )
+    }
+
+    fun loadAllPatches(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
+        val q = appliedQuery
+        if (!force && patchesLoadedFor == q && patchesState is Loadable.Ready) return
+        loadTab(
+            force = force,
+            refreshStale = refreshStale,
+            notify = notify,
+            cached = cache.patches(q),
+            previousReady = patchesState is Loadable.Ready,
+            setState = { patchesState = it },
+            fetch = { Catalog.allPatches(q) },
+            save = { cache.savePatches(q, it) },
+            markLoaded = { patchesLoadedFor = q },
+        )
+    }
+
+    fun loadCurrentTab(
+        next: Tab = tab,
+        force: Boolean = false,
+        refreshStale: Boolean = false,
+        notify: Boolean = false,
+    ) {
+        when (next) {
+            Tab.Apps -> loadApps(force, refreshStale, notify)
+            Tab.Bundles -> loadBundles(force, refreshStale, notify)
+            Tab.AllPatches -> loadAllPatches(force, refreshStale, notify)
+        }
+    }
+
+    fun loadAppBundles(app: CatalogApp, force: Boolean = false, notify: Boolean = false) {
+        val cached = cache.bundles("", app.pkg)
+        val previous = appDetailState is Loadable.Ready
+        if (!force) {
+            if (cached != null) {
+                appDetailState = Loadable.Ready(cached.page)
+                if (cache.isFresh(cached.savedAt)) return
+            } else {
+                appDetailState = Loadable.Loading
+            }
+        } else if (!previous) {
+            if (cached != null) {
+                appDetailState = Loadable.Ready(cached.page)
+            } else {
+                appDetailState = Loadable.Loading
+            }
+        }
+
+        appJob.value?.cancel()
+        appGeneration += 1
+        val generation = appGeneration
+        refreshingApp = true
+        appJob.value = scope.launch {
+            try {
+                val page = Catalog.search("", app.pkg)
+                if (isActive && generation == appGeneration) {
+                    appDetailState = Loadable.Ready(page)
+                    cache.saveBundles("", app.pkg, page)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && generation == appGeneration) {
+                    if (force && previous) {
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else if (cached != null) {
+                        appDetailState = Loadable.Ready(cached.page)
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else {
+                        appDetailState = Loadable.Failed(e.message ?: "unknown error")
+                    }
+                }
+            } finally {
+                if (isActive) refreshingApp = false
+            }
+        }
+    }
+
+    fun loadBundlePatches(
+        bundle: Bundle,
+        pkg: String?,
+        appMode: Boolean,
+        force: Boolean = false,
+        notify: Boolean = false,
+    ) {
+        val cached = cache.detail(bundle.id, pkg)
+        val previous = if (appMode) appBundleState is Loadable.Ready else detailState is Loadable.Ready
+        if (!force) {
+            if (cached != null) {
+                if (appMode) appBundleState = Loadable.Ready(cached.page) else detailState = Loadable.Ready(cached.page)
+                if (cache.isFresh(cached.savedAt)) return
+            } else {
+                if (appMode) appBundleState = Loadable.Loading else detailState = Loadable.Loading
+            }
+        } else if (!previous) {
+            if (cached != null) {
+                if (appMode) appBundleState = Loadable.Ready(cached.page) else detailState = Loadable.Ready(cached.page)
+            } else {
+                if (appMode) appBundleState = Loadable.Loading else detailState = Loadable.Loading
+            }
+        }
+
+        val job = if (appMode) appBundleJob else detailJob
+        job.value?.cancel()
+        val generation = if (appMode) {
+            appBundleGeneration += 1
+            appBundleGeneration
+        } else {
+            detailGeneration += 1
+            detailGeneration
+        }
+        if (appMode) refreshingAppBundle = true else refreshingDetail = true
+        job.value = scope.launch {
+            try {
+                val list = Catalog.patches(bundle.id, pkg)
+                val page = CatalogPage(list, list.size)
+                val current = if (appMode) appBundleGeneration else detailGeneration
+                if (isActive && generation == current) {
+                    if (appMode) appBundleState = Loadable.Ready(page) else detailState = Loadable.Ready(page)
+                    cache.saveDetail(bundle.id, pkg, page)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val current = if (appMode) appBundleGeneration else detailGeneration
+                if (isActive && generation == current) {
+                    if (force && previous) {
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else if (cached != null) {
+                        if (appMode) appBundleState = Loadable.Ready(cached.page) else detailState = Loadable.Ready(cached.page)
+                        if (notify) snackbar.showSnackbar(UPDATE_FAILED)
+                    } else {
+                        val failed = Loadable.Failed(e.message ?: "unknown error")
+                        if (appMode) appBundleState = failed else detailState = failed
+                    }
+                }
+            } finally {
+                if (isActive) {
+                    if (appMode) refreshingAppBundle = false else refreshingDetail = false
                 }
             }
         }
     }
 
-    fun openBundle(bundle: Bundle, pkg: String? = packageFilter) {
-        detailJob.value?.cancel()
+    fun openBundle(bundle: Bundle, pkg: String?) {
         open = bundle
         detailPackage = pkg
-        detailState = Loadable.Loading
-        detailJob.value = scope.launch {
-            try {
-                val list = Catalog.patches(bundle.id, pkg)
-                if (isActive && open?.id == bundle.id) {
-                    detailState = Loadable.Ready(CatalogPage(list, list.size))
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (isActive && open?.id == bundle.id) {
-                    detailState = Loadable.Failed(e.message ?: "unknown error")
-                }
+        patchView = null
+        detailState = cache.detail(bundle.id, pkg)?.let { Loadable.Ready(it.page) } ?: Loadable.Loading
+        loadBundlePatches(bundle, pkg, appMode = false)
+    }
+
+    fun openApp(app: CatalogApp) {
+        appDetail = app
+        appBundle = null
+        patchView = null
+        packageFilter = null
+        packageLabel = null
+        formats = emptySet()
+        appBundleJob.value?.cancel()
+        refreshingAppBundle = false
+        appDetailState = cache.bundles("", app.pkg)?.let { Loadable.Ready(it.page) } ?: Loadable.Loading
+        loadAppBundles(app)
+    }
+
+    fun openAppBundle(bundle: Bundle) {
+        appBundle = bundle
+        patchView = null
+        val pkg = appDetail?.pkg
+        appBundleState = cache.detail(bundle.id, pkg)?.let { Loadable.Ready(it.page) } ?: Loadable.Loading
+        loadBundlePatches(bundle, pkg, appMode = true)
+    }
+
+    fun closeTopDetail() {
+        when {
+            patchView != null -> patchView = null
+            appBundle != null -> {
+                appBundle = null
+                appBundleJob.value?.cancel()
+                refreshingAppBundle = false
+            }
+            appDetail != null -> {
+                appDetail = null
+                appJob.value?.cancel()
+                refreshingApp = false
+            }
+            tab == Tab.Bundles && open != null -> {
+                open = null
+                detailJob.value?.cancel()
+                refreshingDetail = false
             }
         }
     }
@@ -221,7 +479,9 @@ private fun App() {
         if (packageFilter == null && packageLabel == null) return
         packageFilter = null
         packageLabel = null
-        search(Tab.Bundles)
+        appliedQuery = query
+        open = null
+        loadCurrentTab(Tab.Bundles, refreshStale = true)
     }
 
     fun clearBundleFilters() {
@@ -229,114 +489,163 @@ private fun App() {
         packageFilter = null
         packageLabel = null
         formats = emptySet()
-        if (hadPackage) search(Tab.Bundles)
+        if (hadPackage) {
+            appliedQuery = query
+            open = null
+            loadCurrentTab(Tab.Bundles, refreshStale = true)
+        }
     }
 
     fun clearQuery() {
         query = ""
-        searchActive = false
-        search()
+        appliedQuery = ""
+        if (tab == Tab.Bundles) open = null
+        focusManager.clearFocus()
+        loadCurrentTab(tab, refreshStale = false)
+    }
+
+    fun search(current: Tab = tab) {
+        appliedQuery = query
+        if (current == Tab.Bundles) open = null
+        focusManager.clearFocus()
+        loadCurrentTab(current, refreshStale = true)
     }
 
     fun selectTab(next: Tab) {
         if (next == tab) {
-            if (next == Tab.Bundles && open != null) open = null
+            closeTopDetail()
             return
         }
         tab = next
-        open = null
-        searchActive = false
+        query = ""
+        appliedQuery = ""
         packageFilter = null
         packageLabel = null
-        search(next)
-    }
-
-    fun openApp(app: CatalogApp) {
-        packageFilter = app.pkg
-        packageLabel = app.name
         formats = emptySet()
-        query = ""
-        searchActive = false
-        tab = Tab.Bundles
         open = null
-        search(Tab.Bundles)
+        appDetail = null
+        appBundle = null
+        patchView = null
+        detailPackage = null
+        searchJob.value?.cancel()
+        detailJob.value?.cancel()
+        appJob.value?.cancel()
+        appBundleJob.value?.cancel()
+        refreshingTab = false
+        refreshingDetail = false
+        refreshingApp = false
+        refreshingAppBundle = false
+        focusManager.clearFocus()
+        loadCurrentTab(next, refreshStale = false)
     }
 
-    BackHandler(enabled = tab == Tab.Bundles && open != null) { open = null }
-
-    val bundlePage = when (val state = bundlesState) {
-        is Loadable.Ready -> state.page
-        else -> null
+    fun refresh() {
+        when {
+            patchView != null -> Unit
+            appBundle != null -> {
+                val bundle = appBundle!!
+                loadBundlePatches(bundle, appDetail?.pkg, appMode = true, force = true, notify = true)
+            }
+            appDetail != null -> loadAppBundles(appDetail!!, force = true, notify = true)
+            tab == Tab.Bundles && open != null ->
+                loadBundlePatches(open!!, detailPackage, appMode = false, force = true, notify = true)
+            else -> loadCurrentTab(tab, force = true, notify = true)
+        }
     }
+
+    BackHandler(
+        enabled = patchView != null || appBundle != null || appDetail != null ||
+            (tab == Tab.Bundles && open != null),
+    ) {
+        closeTopDetail()
+    }
+
+    LaunchedEffect(Unit) { loadCurrentTab(tab, refreshStale = true) }
+
+    val bundlePage = (bundlesState as? Loadable.Ready)?.page
     val visibleBundles = bundlePage?.items
         ?.filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
         .orEmpty()
 
-    val subtitle = if (tab == Tab.Bundles && open != null) {
-        val bundle = open!!
-        "${bundle.source} · ${bundle.version}"
-    } else {
-        when (tab) {
-            Tab.Apps -> appsStatus(appsState, appliedQuery)
-            Tab.Bundles -> bundlesStatus(bundlesState, appliedQuery, packageLabel, formats, visibleBundles)
-            Tab.AllPatches -> patchesStatus(patchesState, appliedQuery)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = maxWidth >= DetailBreakpoint
+        val compactBundle = tab == Tab.Bundles && open != null && !wide
+        val showingPatch = patchView != null
+        val showingApp = appDetail != null
+        val topBundle = when {
+            showingPatch -> null
+            appBundle != null -> appBundle
+            compactBundle -> open
+            else -> null
         }
-    }
-
-    val tabLoading = when (tab) {
-        Tab.Apps -> appsState is Loadable.Loading
-        Tab.Bundles -> bundlesState is Loadable.Loading
-        Tab.AllPatches -> patchesState is Loadable.Loading
-    }
-    val refreshing = if (tab == Tab.Bundles && open != null) {
-        detailState is Loadable.Loading
-    } else {
-        tabLoading
-    }
-
-    fun refresh() {
-        val current = open
-        if (tab == Tab.Bundles && current != null) openBundle(current, detailPackage) else search(tab)
-    }
-
-    Scaffold(
-        topBar = {
-            PageHeader(
-                title = tab.label,
-                subtitle = subtitle,
-                refreshing = refreshing,
-                onRefresh = { refresh() },
-            )
-        },
-        bottomBar = {
-            ShortNavigationBar {
-                Tab.entries.forEach { item ->
-                    ShortNavigationBarItem(
-                        selected = tab == item,
-                        onClick = { selectTab(item) },
-                        icon = { Icon(item.icon, contentDescription = null) },
-                        label = { Text(item.label) },
-                    )
-                }
+        val pageTitle = when {
+            showingPatch -> "Patch"
+            topBundle != null -> topBundle.source
+            showingApp -> appDetail!!.name
+            else -> tab.label
+        }
+        val pageSubtitle = when {
+            showingPatch -> patchView!!.patch.app.ifBlank {
+                patchView!!.patch.pkg.ifBlank { "Patch details" }
             }
-        },
-    ) { inner ->
-        BoxWithConstraints(Modifier.fillMaxSize().padding(inner)) {
-            val wide = maxWidth >= DetailBreakpoint
-            val compactDetail = tab == Tab.Bundles && open != null && !wide
-            Column(Modifier.fillMaxSize()) {
-                if (!compactDetail) {
-                    SearchBar(
-                        query = query,
-                        onQueryChange = { query = it },
-                        onSearch = {
-                            search()
-                            searchActive = false
-                        },
-                        active = searchActive,
-                        onActiveChange = { searchActive = it },
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            topBundle != null -> bundleSubtitle(
+                topBundle,
+                if (appBundle != null) appBundleState else detailState,
+            )
+            showingApp -> countText(appDetail!!.bundleCount, "bundle", "bundles") + " · " + appDetail!!.pkg
+            else -> when (tab) {
+                Tab.Apps -> appsStatus(appsState, appliedQuery)
+                Tab.Bundles -> bundlesStatus(bundlesState, appliedQuery, packageLabel, formats, visibleBundles)
+                Tab.AllPatches -> patchesStatus(patchesState, appliedQuery)
+            }
+        }
+        val pageRefreshing = when {
+            showingPatch -> false
+            appBundle != null -> refreshingAppBundle
+            appDetail != null -> refreshingApp
+            tab == Tab.Bundles && open != null -> refreshingDetail
+            else -> refreshingTab
+        }
+        val backAction: (() -> Unit)? = when {
+            showingPatch || topBundle != null || showingApp -> {
+                val action = { closeTopDetail() }
+                action
+            }
+            else -> null
+        }
+        val showSearch = !showingPatch && !showingApp && !compactBundle
+
+        Scaffold(
+            topBar = {
+                PageHeader(
+                    title = pageTitle,
+                    subtitle = pageSubtitle,
+                    refreshing = pageRefreshing,
+                    onRefresh = { refresh() },
+                    onBack = backAction,
+                    showRefresh = !showingPatch,
+                )
+            },
+            bottomBar = {
+                ShortNavigationBar {
+                    Tab.entries.forEach { item ->
+                        ShortNavigationBarItem(
+                            selected = tab == item,
+                            onClick = { selectTab(item) },
+                            icon = { Icon(item.icon, contentDescription = null) },
+                            label = { Text(item.label) },
+                        )
+                    }
+                }
+            },
+            snackbarHost = { SnackbarHost(snackbar) },
+        ) { inner ->
+            Column(Modifier.fillMaxSize().padding(inner)) {
+                if (showSearch) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         placeholder = { Text(searchHint(tab)) },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         trailingIcon = {
@@ -346,17 +655,16 @@ private fun App() {
                                 }
                             }
                         },
-                    ) {
-                        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 20.dp)) {
-                            Text("Search the catalog", style = MaterialTheme.typography.titleLarge)
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                "Find apps, bundles or patches by name, package or keyword. Press search to update the list.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                        singleLine = true,
+                        shape = RoundedCornerShape(28.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                search()
+                                focusManager.clearFocus()
+                            },
+                        ),
+                    )
                     if (tab == Tab.Bundles) {
                         BundleFilterRow(
                             packageLabel = packageLabel,
@@ -370,79 +678,115 @@ private fun App() {
                 }
 
                 Box(Modifier.fillMaxWidth().weight(1f)) {
-                    when (tab) {
-                        Tab.Apps -> AppsPane(
-                            state = appsState,
-                            query = appliedQuery,
-                            onRetry = { search(Tab.Apps) },
-                            onClearQuery = { clearQuery() },
-                            onOpenApp = { openApp(it) },
+                    when {
+                        showingPatch -> PatchDetailPane(
+                            patch = patchView!!.patch,
+                            bundle = patchView!!.bundle,
+                            modifier = Modifier.fillMaxSize(),
                         )
-                        Tab.Bundles -> {
-                            val selected = open
-                            if (wide) {
-                                Row(Modifier.fillMaxSize()) {
+                        showingApp -> {
+                            val app = appDetail!!
+                            val bundle = appBundle
+                            if (bundle != null) {
+                                PatchListBody(
+                                    bundle = bundle,
+                                    state = appBundleState,
+                                    onRetry = {
+                                        loadBundlePatches(bundle, app.pkg, appMode = true, force = true)
+                                    },
+                                    onOpenPatch = { patchView = PatchView(it, bundle) },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                AppDetailPane(
+                                    app = app,
+                                    state = appDetailState,
+                                    onRetry = { loadAppBundles(app, force = true) },
+                                    onOpenBundle = { openAppBundle(it) },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                        compactBundle -> {
+                            val bundle = open!!
+                            PatchListBody(
+                                bundle = bundle,
+                                state = detailState,
+                                onRetry = {
+                                    loadBundlePatches(bundle, detailPackage, appMode = false, force = true)
+                                },
+                                onOpenPatch = { patchView = PatchView(it, bundle) },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        else -> when (tab) {
+                            Tab.Apps -> AppsPane(
+                                state = appsState,
+                                query = appliedQuery,
+                                onRetry = { loadApps(force = true) },
+                                onClearQuery = { clearQuery() },
+                                onOpenApp = { openApp(it) },
+                            )
+                            Tab.Bundles -> {
+                                if (wide) {
+                                    Row(Modifier.fillMaxSize()) {
+                                        BundlePane(
+                                            state = bundlesState,
+                                            visible = visibleBundles,
+                                            appliedQuery = appliedQuery,
+                                            packageLabel = packageLabel,
+                                            formats = formats,
+                                            selectedId = open?.id,
+                                            onRetry = { loadBundles(force = true) },
+                                            onClearFilters = { clearBundleFilters() },
+                                            onClearQuery = { clearQuery() },
+                                            onOpen = { openBundle(it, packageFilter) },
+                                            modifier = Modifier.weight(0.42f),
+                                        )
+                                        VerticalDivider()
+                                        PatchPane(
+                                            bundle = open,
+                                            state = detailState,
+                                            wide = true,
+                                            onBack = { open = null },
+                                            onRetry = {
+                                                open?.let {
+                                                    loadBundlePatches(it, detailPackage, appMode = false, force = true)
+                                                }
+                                            },
+                                            onOpenPatch = { patchView = PatchView(it, open) },
+                                            modifier = Modifier.weight(0.58f),
+                                        )
+                                    }
+                                } else {
                                     BundlePane(
                                         state = bundlesState,
                                         visible = visibleBundles,
                                         appliedQuery = appliedQuery,
                                         packageLabel = packageLabel,
                                         formats = formats,
-                                        selectedId = selected?.id,
-                                        onRetry = { search(Tab.Bundles) },
+                                        selectedId = null,
+                                        onRetry = { loadBundles(force = true) },
                                         onClearFilters = { clearBundleFilters() },
                                         onClearQuery = { clearQuery() },
-                                        onOpen = { openBundle(it) },
-                                        modifier = Modifier.weight(0.42f),
-                                    )
-                                    VerticalDivider()
-                                    PatchPane(
-                                        bundle = selected,
-                                        state = detailState,
-                                        wide = true,
-                                        onBack = { open = null },
-                                        onRetry = { selected?.let { openBundle(it, detailPackage) } },
-                                        modifier = Modifier.weight(0.58f),
+                                        onOpen = { openBundle(it, packageFilter) },
+                                        modifier = Modifier.fillMaxSize(),
                                     )
                                 }
-                            } else if (selected == null) {
-                                BundlePane(
-                                    state = bundlesState,
-                                    visible = visibleBundles,
-                                    appliedQuery = appliedQuery,
-                                    packageLabel = packageLabel,
-                                    formats = formats,
-                                    selectedId = null,
-                                    onRetry = { search(Tab.Bundles) },
-                                    onClearFilters = { clearBundleFilters() },
-                                    onClearQuery = { clearQuery() },
-                                    onOpen = { openBundle(it) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                PatchPane(
-                                    bundle = selected,
-                                    state = detailState,
-                                    wide = false,
-                                    onBack = { open = null },
-                                    onRetry = { openBundle(selected, detailPackage) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
                             }
+                            Tab.AllPatches -> PatchesPane(
+                                state = patchesState,
+                                query = appliedQuery,
+                                onRetry = { loadAllPatches(force = true) },
+                                onClearQuery = { clearQuery() },
+                                onOpenPatch = { patchView = PatchView(it, null) },
+                            )
                         }
-                        Tab.AllPatches -> PatchesPane(
-                            state = patchesState,
-                            query = appliedQuery,
-                            onRetry = { search(Tab.AllPatches) },
-                            onClearQuery = { clearQuery() },
-                        )
                     }
                 }
             }
         }
     }
-
-    LaunchedEffect(Unit) { search(tab) }
 }
 
 private fun searchHint(tab: Tab): String = when (tab) {
@@ -505,6 +849,14 @@ private fun bundlesStatus(
             else -> countText(page.total, "bundle", "bundles")
         }
     }
+}
+
+private fun bundleSubtitle(bundle: Bundle, state: Loadable<Patch>): String {
+    val count = when (state) {
+        is Loadable.Ready -> state.page.items.size
+        else -> bundle.patches
+    }
+    return bundle.format + " · " + bundle.version + " · " + countText(count, "patch", "patches")
 }
 
 private fun patchesStatus(state: Loadable<Patch>, query: String): String = when (state) {
@@ -646,6 +998,7 @@ private fun PatchesPane(
     query: String,
     onRetry: () -> Unit,
     onClearQuery: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false)
@@ -669,6 +1022,8 @@ private fun PatchesPane(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     PatchFeed(
                         patches = patches,
+                        showContext = true,
+                        onOpen = onOpenPatch,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
                     )
                 }
@@ -753,6 +1108,7 @@ private fun PatchPane(
     wide: Boolean,
     onBack: () -> Unit,
     onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
     modifier: Modifier,
 ) {
     if (bundle == null) {
@@ -780,11 +1136,216 @@ private fun PatchPane(
                             message = "This release doesn’t list any patches.",
                         )
                     } else {
-                        PatchFeed(patches, Modifier.fillMaxSize())
+                        PatchFeed(
+                            patches = patches,
+                            showContext = false,
+                            onOpen = onOpenPatch,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AppDetailPane(
+    app: CatalogApp,
+    state: Loadable<Bundle>,
+    onRetry: () -> Unit,
+    onOpenBundle: (Bundle) -> Unit,
+    modifier: Modifier,
+) {
+    Column(modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppIcon(app.name, app.iconUrl)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    countText(app.bundleCount, "bundle", "bundles"),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    app.pkg,
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        HorizontalDivider()
+        when (state) {
+            Loadable.Loading -> LoadingList(withIcon = false, modifier = Modifier.weight(1f))
+            is Loadable.Failed -> ErrorPanel(
+                "Couldn’t load bundles",
+                state.reason,
+                onRetry,
+                Modifier.weight(1f),
+            )
+            is Loadable.Ready -> {
+                val bundles = state.page.items
+                if (bundles.isEmpty()) {
+                    StatePanel(
+                        icon = Icons.AutoMirrored.Filled.List,
+                        title = "No bundles for this app",
+                        message = "The catalog doesn’t list any releases for this app.",
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Bundles",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            formatCount(state.page.total),
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    BundleList(
+                        bundles = bundles,
+                        selectedId = null,
+                        onClick = onOpenBundle,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatchListBody(
+    bundle: Bundle,
+    state: Loadable<Patch>,
+    onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
+    modifier: Modifier,
+) {
+    when (state) {
+        Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
+        is Loadable.Failed -> ErrorPanel("Couldn’t load patches", state.reason, onRetry, modifier)
+        is Loadable.Ready -> {
+            val patches = state.page.items
+            if (patches.isEmpty()) {
+                StatePanel(
+                    icon = Icons.Filled.Build,
+                    title = "No patches in this bundle",
+                    message = "This release doesn’t list any patches.",
+                    modifier = modifier,
+                )
+            } else {
+                PatchFeed(
+                    patches = patches,
+                    showContext = false,
+                    onOpen = onOpenPatch,
+                    modifier = modifier,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatchDetailPane(
+    patch: Patch,
+    bundle: Bundle?,
+    modifier: Modifier,
+) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+    ) {
+        Text(
+            patch.name,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (patch.app.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                patch.app,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        if (patch.pkg.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                patch.pkg,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (patch.versions.isNotBlank()) {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Versions",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                patch.versions,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (patch.description.isNotBlank()) {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Description",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                patch.description,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        if (bundle != null) {
+            Spacer(Modifier.height(28.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "Bundle",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                bundle.source,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                bundle.format + " · " + bundle.version + " · " +
+                    countText(bundle.patches, "patch", "patches"),
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -960,35 +1521,28 @@ private fun BundleList(
 @Composable
 private fun PatchFeed(
     patches: List<Patch>,
+    showContext: Boolean,
+    onOpen: (Patch) -> Unit,
     modifier: Modifier,
 ) {
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(patches, key = { index, patch -> "${patch.pkg}:${patch.name}:$index" }) { index, patch ->
+        itemsIndexed(patches, key = { index, patch -> patch.pkg + ":" + patch.name + ":" + index }) { index, patch ->
             SegmentedListItem(
+                onClick = { onOpen(patch) },
                 shapes = ListItemDefaults.segmentedShapes(index, patches.size),
                 colors = ListItemDefaults.segmentedColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 ),
-                supportingContent = { PatchSupporting(patch) },
-                trailingContent = {
-                    Text(
-                        patch.versions,
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
+                supportingContent = { PatchSupporting(patch, showContext) },
             ) {
                 Text(
                     patch.name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -998,13 +1552,14 @@ private fun PatchFeed(
 }
 
 @Composable
-private fun PatchSupporting(patch: Patch) {
-    Column {
-        if (patch.app.isNotEmpty()) {
+private fun PatchSupporting(patch: Patch, showContext: Boolean) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (showContext && (patch.app.isNotEmpty() || patch.pkg.isNotEmpty())) {
             Text(
-                "${patch.app} · ${patch.pkg}",
+                if (patch.app.isNotEmpty()) patch.app + " · " + patch.pkg else patch.pkg,
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1013,7 +1568,7 @@ private fun PatchSupporting(patch: Patch) {
             Text(
                 patch.description,
                 style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
+                maxLines = if (showContext) 2 else 3,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -1026,6 +1581,8 @@ private fun PageHeader(
     subtitle: String,
     refreshing: Boolean,
     onRefresh: () -> Unit,
+    onBack: (() -> Unit)? = null,
+    showRefresh: Boolean = true,
 ) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
@@ -1033,15 +1590,24 @@ private fun PageHeader(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .heightIn(min = 64.dp)
-                .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = if (onBack != null) 4.dp else 16.dp, end = 4.dp, top = 6.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .padding(start = if (onBack != null) 4.dp else 0.dp),
+            ) {
                 Text(
                     title,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = if (onBack != null) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
@@ -1052,8 +1618,16 @@ private fun PageHeader(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = onRefresh, enabled = !refreshing) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
+            if (showRefresh) {
+                if (refreshing) {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    }
+                } else {
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
+                    }
+                }
             }
         }
     }
