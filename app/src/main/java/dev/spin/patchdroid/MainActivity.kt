@@ -584,14 +584,12 @@ private fun App() {
             else -> tab.label
         }
         val pageSubtitle = when {
-            showingPatch -> patchView!!.patch.app.ifBlank {
-                patchView!!.patch.pkg.ifBlank { "Patch details" }
-            }
+            showingPatch -> ""
             topBundle != null -> bundleSubtitle(
                 topBundle,
                 if (appBundle != null) appBundleState else detailState,
             )
-            showingApp -> countText(appDetail!!.bundleCount, "bundle", "bundles") + " · " + appDetail!!.pkg
+            showingApp -> ""
             else -> when (tab) {
                 Tab.Apps -> appsStatus(appsState, appliedQuery)
                 Tab.Bundles -> bundlesStatus(bundlesState, appliedQuery, packageLabel, formats, visibleBundles)
@@ -1165,14 +1163,9 @@ private fun AppDetailPane(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    countText(app.bundleCount, "bundle", "bundles"),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
                     app.pkg,
                     fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1609,13 +1602,15 @@ private fun PageHeader(
                     maxLines = if (onBack != null) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (showRefresh) {
                 if (refreshing) {
