@@ -2,8 +2,11 @@
 
 package dev.spin.patchdroid
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle as AndroidBundle
 import android.util.LruCache
 import androidx.activity.ComponentActivity
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,10 +53,12 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,6 +66,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
@@ -70,6 +77,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -92,6 +100,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -571,34 +580,26 @@ private fun App() {
     LaunchedEffect(Unit) { loadCurrentTab(tab, refreshStale = true) }
 
     val bundlePage = (bundlesState as? Loadable.Ready)?.page
-    val visibleBundles = bundlePage?.items
-        ?.filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
-        .orEmpty()
+    val latestBundleItems = latestBundles(bundlePage?.items.orEmpty())
+    val visibleBundles = latestBundleItems
+        .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= DetailBreakpoint
-        val compactBundle = tab == Tab.Bundles && open != null && !wide
         val showingPatch = patchView != null
         val showingApp = appDetail != null
-        val topBundle = when {
-            showingPatch -> null
-            appBundle != null -> appBundle
-            compactBundle -> open
-            else -> null
-        }
+        val sheetBundle = appBundle ?: if (!wide && tab == Tab.Bundles) open else null
+        val sheetAppMode = appBundle != null
+        val sheetVisible = sheetBundle != null && !showingPatch
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
         val pageTitle = when {
             showingPatch -> "Patch"
-            topBundle != null -> topBundle.source
             showingApp -> appDetail!!.name
             else -> tab.label
         }
         val pageSubtitle = when {
-            showingPatch -> ""
-            topBundle != null -> bundleSubtitle(
-                topBundle,
-                if (appBundle != null) appBundleState else detailState,
-            )
-            showingApp -> ""
+            showingPatch || showingApp -> ""
             else -> when (tab) {
                 Tab.Apps -> appsStatus(appsState, appliedQuery)
                 Tab.Bundles -> bundlesStatus(bundlesState, appliedQuery, packageLabel, formats, visibleBundles)
@@ -612,14 +613,12 @@ private fun App() {
             tab == Tab.Bundles && open != null -> refreshingDetail
             else -> refreshingTab
         }
-        val backAction: (() -> Unit)? = when {
-            showingPatch || topBundle != null || showingApp -> {
-                val action = { closeTopDetail() }
-                action
-            }
-            else -> null
+        val backAction: (() -> Unit)? = if (showingPatch || showingApp) {
+            ({ closeTopDetail() })
+        } else {
+            null
         }
-        val showSearch = !showingPatch && !showingApp && !compactBundle
+        val showSearch = !showingPatch && !showingApp
 
         Scaffold(
             topBar = {
@@ -690,41 +689,13 @@ private fun App() {
                             bundle = patchView!!.bundle,
                             modifier = Modifier.fillMaxSize(),
                         )
-                        showingApp -> {
-                            val app = appDetail!!
-                            val bundle = appBundle
-                            if (bundle != null) {
-                                PatchListBody(
-                                    bundle = bundle,
-                                    state = appBundleState,
-                                    onRetry = {
-                                        loadBundlePatches(bundle, app.pkg, appMode = true, force = true)
-                                    },
-                                    onOpenPatch = { patchView = PatchView(it, bundle) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                AppDetailPane(
-                                    app = app,
-                                    state = appDetailState,
-                                    onRetry = { loadAppBundles(app, force = true) },
-                                    onOpenBundle = { openAppBundle(it) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-                        }
-                        compactBundle -> {
-                            val bundle = open!!
-                            PatchListBody(
-                                bundle = bundle,
-                                state = detailState,
-                                onRetry = {
-                                    loadBundlePatches(bundle, detailPackage, appMode = false, force = true)
-                                },
-                                onOpenPatch = { patchView = PatchView(it, bundle) },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                        showingApp -> AppDetailPane(
+                            app = appDetail!!,
+                            state = appDetailState,
+                            onRetry = { loadAppBundles(appDetail!!, force = true) },
+                            onOpenBundle = { openAppBundle(it) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
                         else -> when (tab) {
                             Tab.Apps -> AppsPane(
                                 state = appsState,
@@ -791,8 +762,97 @@ private fun App() {
                     }
                 }
             }
+
+        if (sheetVisible && sheetBundle != null) {
+            ModalBottomSheet(
+                onDismissRequest = { closeTopDetail() },
+                sheetState = sheetState,
+                dragHandle = { BottomSheetDefaults.DragHandle() },
+            ) {
+                BundleSheet(
+                    bundle = sheetBundle,
+                    state = if (sheetAppMode) appBundleState else detailState,
+                    refreshing = if (sheetAppMode) refreshingAppBundle else refreshingDetail,
+                    onRefresh = {
+                        if (sheetAppMode) {
+                            loadBundlePatches(
+                                sheetBundle,
+                                appDetail?.pkg,
+                                appMode = true,
+                                force = true,
+                                notify = true,
+                            )
+                        } else {
+                            loadBundlePatches(
+                                sheetBundle,
+                                detailPackage,
+                                appMode = false,
+                                force = true,
+                                notify = true,
+                            )
+                        }
+                    },
+                    onRetry = {
+                        if (sheetAppMode) {
+                            loadBundlePatches(sheetBundle, appDetail?.pkg, appMode = true, force = true)
+                        } else {
+                            loadBundlePatches(sheetBundle, detailPackage, appMode = false, force = true)
+                        }
+                    },
+                    onOpenPatch = { patch ->
+                        val fromApp = sheetAppMode
+                        if (fromApp) {
+                            appBundle = null
+                            appBundleJob.value?.cancel()
+                            refreshingAppBundle = false
+                        } else {
+                            open = null
+                            detailJob.value?.cancel()
+                            refreshingDetail = false
+                        }
+                        patchView = PatchView(patch, sheetBundle)
+                    },
+                )
+            }
         }
     }
+}
+
+private fun latestBundles(bundles: List<Bundle>): List<Bundle> {
+    val best = LinkedHashMap<String, Bundle>()
+    for (bundle in bundles) {
+        val key = bundle.sourceUrl.ifBlank { bundle.source }.lowercase()
+        val current = best[key]
+        if (current == null || betterBundle(bundle, current)) best[key] = bundle
+    }
+    return best.values.toList()
+}
+
+private fun betterBundle(candidate: Bundle, current: Bundle): Boolean {
+    if (candidate.isLatest != current.isLatest) return candidate.isLatest
+    return candidate.created > current.created
+}
+
+private fun githubRepo(url: String): String? {
+    val marker = "github.com/"
+    val at = url.indexOf(marker, ignoreCase = true)
+    if (at < 0) return null
+    val parts = url.substring(at + marker.length).trim('/').split('/')
+    if (parts.size < 2 || parts[0].isBlank() || parts[1].isBlank()) return null
+    val repo = parts[1].substringBefore('?').substringBefore('#').removeSuffix(".git")
+    if (repo.isBlank()) return null
+    return parts[0] + "/" + repo
+}
+
+private fun morpheAddUrl(bundle: Bundle, pkg: String): String? {
+    val repo = githubRepo(bundle.sourceUrl) ?: return null
+    val app = if (pkg.isNotBlank()) "&app=" + Uri.encode(pkg) else ""
+    return "https://morphe.software/add-source?github=" + Uri.encode(repo, "/") + app
+}
+
+private fun openUrl(context: Context, url: String) {
+    if (url.isBlank()) return
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
 }
 
 private fun searchHint(tab: Tab): String = when (tab) {
@@ -826,44 +886,26 @@ private fun bundlesStatus(
 ): String = when (state) {
     Loadable.Loading -> "Contacting catalog…"
     is Loadable.Failed -> "Catalog unavailable"
-    is Loadable.Ready -> {
-        val page = state.page
-        when {
-            packageLabel != null -> when {
-                visible.isEmpty() -> "No bundles for $packageLabel"
-                formats.isEmpty() && page.total > page.items.size ->
-                    "$packageLabel · ${formatCount(visible.size)} of ${countText(page.total, "bundle", "bundles")}"
-                else -> "$packageLabel · ${countText(visible.size, "bundle", "bundles")}"
-            }
-            formats.isNotEmpty() -> if (visible.isEmpty()) {
-                "No bundles with those formats"
-            } else {
-                "${formatCount(visible.size)} of ${countText(page.items.size, "bundle", "bundles")}"
-            }
-            query.isNotBlank() -> if (visible.isEmpty()) {
-                "No bundles for “$query”"
-            } else {
-                val loaded = if (formats.isEmpty() && page.total > page.items.size) {
-                    "${formatCount(visible.size)} of ${countText(page.total, "bundle", "bundles")}"
-                } else {
-                    countText(visible.size, "bundle", "bundles")
-                }
-                "$loaded for “$query”"
-            }
-            page.total > page.items.size ->
-                "${formatCount(page.items.size)} of ${countText(page.total, "bundle", "bundles")}"
-            else -> countText(page.total, "bundle", "bundles")
+    is Loadable.Ready -> when {
+        packageLabel != null -> if (visible.isEmpty()) {
+            "No bundles for $packageLabel"
+        } else {
+            "$packageLabel · ${countText(visible.size, "bundle", "bundles")}"
         }
+        formats.isNotEmpty() -> if (visible.isEmpty()) {
+            "No bundles with those formats"
+        } else {
+            countText(visible.size, "bundle", "bundles")
+        }
+        query.isNotBlank() -> if (visible.isEmpty()) {
+            "No bundles for “$query”"
+        } else {
+            "${countText(visible.size, "bundle", "bundles")} for “$query”"
+        }
+        else -> countText(visible.size, "bundle", "bundles")
     }
 }
 
-private fun bundleSubtitle(bundle: Bundle, state: Loadable<Patch>): String {
-    val count = when (state) {
-        is Loadable.Ready -> state.page.items.size
-        else -> bundle.patches
-    }
-    return bundle.format + " · " + bundle.version + " · " + countText(count, "patch", "patches")
-}
 
 private fun patchesStatus(state: Loadable<Patch>, query: String): String = when (state) {
     Loadable.Loading -> "Contacting catalog…"
@@ -1163,25 +1205,42 @@ private fun AppDetailPane(
     onOpenBundle: (Bundle) -> Unit,
     modifier: Modifier,
 ) {
+    val bundles = (state as? Loadable.Ready)?.page?.items.orEmpty()
+    val latest = latestBundles(bundles)
     Column(modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
-            AppIcon(app.name, app.iconUrl)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    app.pkg,
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Row(
+                Modifier.fillMaxWidth().padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AppIcon(app.name, app.iconUrl, size = 56.dp, corner = 18.dp)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (state is Loadable.Ready) {
+                            countText(latest.size, "bundle", "bundles")
+                        } else {
+                            "Bundles"
+                        },
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        app.pkg,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
-        HorizontalDivider()
         when (state) {
             Loadable.Loading -> LoadingList(withIcon = false, modifier = Modifier.weight(1f))
             is Loadable.Failed -> ErrorPanel(
@@ -1190,45 +1249,80 @@ private fun AppDetailPane(
                 onRetry,
                 Modifier.weight(1f),
             )
-            is Loadable.Ready -> {
-                val bundles = state.page.items
-                if (bundles.isEmpty()) {
-                    StatePanel(
-                        icon = Icons.AutoMirrored.Filled.List,
-                        title = "No bundles for this app",
-                        message = "The catalog doesn’t list any releases for this app.",
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "Bundles",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            formatCount(if (state.page.total > 0) state.page.total else bundles.size),
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    BundleList(
-                        bundles = bundles,
-                        selectedId = null,
-                        onClick = onOpenBundle,
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                    )
-                }
+            is Loadable.Ready -> if (latest.isEmpty()) {
+                StatePanel(
+                    icon = Icons.AutoMirrored.Filled.List,
+                    title = "No bundles for this app",
+                    message = "The catalog doesn’t list any releases for this app.",
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                BundleList(
+                    bundles = latest,
+                    selectedId = null,
+                    onClick = onOpenBundle,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
 }
 
+@Composable
+private fun BundleSheet(
+    bundle: Bundle,
+    state: Loadable<Patch>,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AppIcon(bundle.source, bundle.iconUrl, size = 56.dp, corner = 18.dp)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        bundle.source,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        bundle.version + " · " + countText(bundle.patches, "patch", "patches"),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onRefresh, enabled = !refreshing) {
+                    if (refreshing) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh patches")
+                    }
+                }
+            }
+        }
+        PatchListBody(
+            bundle = bundle,
+            state = state,
+            onRetry = onRetry,
+            onOpenPatch = onOpenPatch,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
 @Composable
 private fun PatchListBody(
     bundle: Bundle,
@@ -1267,33 +1361,75 @@ private fun PatchDetailPane(
     bundle: Bundle?,
     modifier: Modifier,
 ) {
+    val context = LocalContext.current
+    var linkedState by remember(patch.bundleId) { mutableStateOf(bundle) }
+    LaunchedEffect(patch.bundleId) {
+        if (linkedState == null && patch.bundleId.isNotBlank()) {
+            linkedState = Catalog.bundle(patch.bundleId)
+        }
+    }
+    val linked = linkedState ?: bundle
+    val repo = linked?.sourceUrl.orEmpty()
+    val repoLabel = if (githubRepo(repo) != null) "GitHub" else "Source"
+    val morphe = linked?.let { morpheAddUrl(it, patch.pkg) }
     Column(
         modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 20.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-        Text(
-            patch.name,
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.SemiBold,
-        )
-        if (patch.app.isNotBlank()) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                patch.app,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
-            )
-        }
-        if (patch.pkg.isNotBlank()) {
-            Spacer(Modifier.height(2.dp))
-            Text(
-                patch.pkg,
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Text(
+                    patch.name,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (patch.app.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        patch.app,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (patch.pkg.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        patch.pkg,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (repo.isNotBlank() || morphe != null) {
+                    Spacer(Modifier.height(18.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (repo.isNotBlank()) {
+                            FilledTonalButton(
+                                onClick = { openUrl(context, repo) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(repoLabel)
+                            }
+                        }
+                        if (morphe != null) {
+                            Button(
+                                onClick = { openUrl(context, morphe) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Add to Morphe")
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (patch.versions.isNotBlank()) {
             Spacer(Modifier.height(24.dp))
@@ -1322,29 +1458,28 @@ private fun PatchDetailPane(
                 style = MaterialTheme.typography.bodyLarge,
             )
         }
-        if (bundle != null) {
+        if (linked != null) {
             Spacer(Modifier.height(28.dp))
             HorizontalDivider()
             Spacer(Modifier.height(16.dp))
-            Text(
-                "Bundle",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                bundle.source,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                bundle.format + " · " + bundle.version + " · " +
-                    countText(bundle.patches, "patch", "patches"),
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AppIcon(linked.source, linked.iconUrl)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        linked.source,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        linked.version + " · " + countText(linked.patches, "patch", "patches"),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -1375,6 +1510,8 @@ private fun BundleHeader(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
         }
+        AppIcon(bundle.source, bundle.iconUrl, size = 48.dp, corner = 14.dp)
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.padding(start = if (wide) 0.dp else 4.dp).weight(1f)) {
             Text(
                 bundle.source,
@@ -1385,7 +1522,7 @@ private fun BundleHeader(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "${bundle.format} · ${bundle.version} · ${countText(patchCount, "patch", "patches")}",
+                bundle.version + " · " + countText(patchCount, "patch", "patches"),
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1416,7 +1553,7 @@ private fun AppList(
                 leadingContent = { AppIcon(app.name, app.iconUrl) },
                 supportingContent = {
                     Text(
-                        "${countText(app.bundleCount, "bundle", "bundles")} · ${app.pkg}",
+                        app.pkg,
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
@@ -1475,9 +1612,10 @@ private fun BundleList(
                         MaterialTheme.colorScheme.surfaceContainerHigh
                     },
                 ),
+                leadingContent = { AppIcon(bundle.source, bundle.iconUrl) },
                 supportingContent = {
                     Text(
-                        "${bundle.format} · ${countText(bundle.patches, "patch", "patches")} · ${bundle.created}",
+                        countText(bundle.patches, "patch", "patches"),
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
@@ -1541,7 +1679,7 @@ private fun PatchFeed(
             ) {
                 Text(
                     patch.name,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -1606,7 +1744,11 @@ private fun PageHeader(
             ) {
                 Text(
                     title,
-                    style = MaterialTheme.typography.titleLarge,
+                    style = if (onBack == null) {
+                        MaterialTheme.typography.headlineMedium
+                    } else {
+                        MaterialTheme.typography.titleLarge
+                    },
                     fontWeight = FontWeight.SemiBold,
                     maxLines = if (onBack != null) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1790,7 +1932,12 @@ private fun StatePanel(
 }
 
 @Composable
-private fun AppIcon(name: String, url: String) {
+private fun AppIcon(
+    name: String,
+    url: String,
+    size: Dp = 44.dp,
+    corner: Dp = 12.dp,
+) {
     var bitmap by remember(url) { mutableStateOf(AppIconCache.get(url)) }
     LaunchedEffect(url) {
         if (bitmap == null && url.isNotBlank()) {
@@ -1800,8 +1947,8 @@ private fun AppIcon(name: String, url: String) {
         }
     }
     Surface(
-        modifier = Modifier.size(44.dp),
-        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.size(size),
+        shape = RoundedCornerShape(corner),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
         if (bitmap != null) {
@@ -1815,7 +1962,11 @@ private fun AppIcon(name: String, url: String) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     initialOf(name),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = if (size >= 48.dp) {
+                        MaterialTheme.typography.headlineSmall
+                    } else {
+                        MaterialTheme.typography.titleMedium
+                    },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

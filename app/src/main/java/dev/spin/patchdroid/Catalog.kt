@@ -18,6 +18,9 @@ data class Bundle(
     val format: String,
     val patches: Int,
     val created: String,
+    val iconUrl: String = "",
+    val sourceUrl: String = "",
+    val isLatest: Boolean = false,
 )
 
 data class Patch(
@@ -26,6 +29,7 @@ data class Patch(
     val pkg: String,
     val versions: String,
     val description: String,
+    val bundleId: String = "",
 )
 
 data class CatalogApp(
@@ -94,19 +98,43 @@ object Catalog {
             .orEmpty()
         val root = get("/bundles?q=$q$pkg&limit=100&sort=created_at&order=desc")
         val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
-        val items = (0 until arr.length()).map { i ->
-            val o = arr.getJSONObject(i)
-            Bundle(
-                id = o.optString("id"),
-                source = o.optJSONObject("source")?.optJSONArray("aliases")?.optString(0)
-                    ?: o.optString("source_id"),
-                version = o.optString("version"),
-                format = o.optString("bundle_type"),
-                patches = o.optInt("patch_count"),
-                created = o.optString("created_at").take(10),
-            )
-        }
+        val items = (0 until arr.length()).map { i -> parseBundle(arr.getJSONObject(i)) }
         CatalogPage(items, root.optInt("total", items.size))
+    }
+
+    suspend fun bundle(id: String): Bundle? = withContext(Dispatchers.IO) {
+        try {
+            parseBundle(get("/bundles/" + URLEncoder.encode(id, "UTF-8")))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseBundle(o: JSONObject): Bundle {
+        val source = o.optJSONObject("source")
+        val meta = source?.optJSONObject("source_metadatum")
+        val alias = source?.optJSONArray("aliases")?.optString(0).orEmpty()
+        val fallback = listOf(
+            source?.optString("namespace").orEmpty(),
+            source?.optString("repo").orEmpty(),
+        ).filter { it.isNotBlank() }.joinToString("/")
+        return Bundle(
+            id = o.optString("id"),
+            source = alias.ifBlank { fallback }.ifBlank { o.optString("source_id") },
+            version = o.optString("version"),
+            format = o.optString("bundle_type"),
+            patches = o.optInt("patch_count"),
+            created = o.optString("created_at").take(10),
+            iconUrl = o.optString("icon_url").ifBlank {
+                meta?.optString("bundle_icon_url").orEmpty().ifBlank {
+                    meta?.optString("owner_avatar_url").orEmpty()
+                }
+            },
+            sourceUrl = source?.optString("url").orEmpty(),
+            isLatest = o.optBoolean("is_latest", false),
+        )
     }
 
     suspend fun apps(query: String): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
@@ -175,6 +203,7 @@ object Catalog {
             pkg = pkg?.optString("name").orEmpty(),
             versions = first,
             description = o.optString("description"),
+            bundleId = o.optString("bundle_id"),
         )
     }
 }

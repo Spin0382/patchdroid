@@ -53,6 +53,9 @@ class CatalogCache(context: Context) {
                     format = o.optString("format"),
                     patches = o.optInt("patches"),
                     created = o.optString("created"),
+                    iconUrl = o.optString("iconUrl"),
+                    sourceUrl = o.optString("sourceUrl"),
+                    isLatest = o.optBoolean("isLatest"),
                 )
             }
         }
@@ -66,6 +69,9 @@ class CatalogCache(context: Context) {
                 .put("format", bundle.format)
                 .put("patches", bundle.patches)
                 .put("created", bundle.created)
+                .put("iconUrl", bundle.iconUrl)
+                .put("sourceUrl", bundle.sourceUrl)
+                .put("isLatest", bundle.isLatest)
         }
 
     fun patches(query: String): CachedPage<Patch>? = read(key("patches", query)) { root ->
@@ -80,6 +86,7 @@ class CatalogCache(context: Context) {
             .put("pkg", patch.pkg)
             .put("versions", patch.versions)
             .put("description", patch.description)
+            .put("bundleId", patch.bundleId)
     }
 
     fun detail(bundleId: String, packageName: String?): CachedPage<Patch>? =
@@ -96,6 +103,7 @@ class CatalogCache(context: Context) {
                 .put("pkg", patch.pkg)
                 .put("versions", patch.versions)
                 .put("description", patch.description)
+                .put("bundleId", patch.bundleId)
         }
 
     fun isFresh(savedAt: Long): Boolean =
@@ -107,6 +115,7 @@ class CatalogCache(context: Context) {
         pkg = o.optString("pkg"),
         versions = o.optString("versions"),
         description = o.optString("description"),
+        bundleId = o.optString("bundleId"),
     )
 
     private fun <T> read(
@@ -142,7 +151,7 @@ class CatalogCache(context: Context) {
     }
 
     private fun key(prefix: String, query: String, packageName: String? = null): String =
-        "$prefix:${query.trim().lowercase()}:${packageName?.trim()?.lowercase().orEmpty()}"
+        "v2:${prefix}:${query.trim().lowercase()}:${packageName?.trim()?.lowercase().orEmpty()}"
 
     companion object {
         const val TTL_MS = 6L * 60L * 60L * 1000L
