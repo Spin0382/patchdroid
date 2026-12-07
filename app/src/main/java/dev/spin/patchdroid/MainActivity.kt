@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,12 +47,13 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -66,7 +66,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
@@ -76,8 +75,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -95,6 +94,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -125,7 +125,7 @@ private val PageMaxWidth = 880.dp
 private val DetailBreakpoint = 720.dp
 private val SegmentGap = 2.dp
 private const val UPDATE_FAILED = "Couldn’t update. Showing saved data."
-private val AppIconCache = object : LruCache<String, ImageBitmap>(48) {}
+private val AppIconCache = object : LruCache<String, ImageBitmap>(256) {}
 
 private enum class Tab(val label: String, val icon: ImageVector) {
     Apps("Apps", Icons.Filled.Home),
@@ -176,6 +176,11 @@ private fun App() {
     var appsLoadedFor by remember { mutableStateOf<String?>(null) }
     var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
     var patchesLoadedFor by remember { mutableStateOf<String?>(null) }
+
+    var appsOffset by remember { mutableStateOf(0) }
+    var appsHasMore by remember { mutableStateOf(false) }
+    var appsLoadingMore by remember { mutableStateOf(false) }
+    var appsMoreFailed by remember { mutableStateOf(false) }
 
     var appDetail by remember { mutableStateOf<CatalogApp?>(null) }
     var appDetailState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
@@ -260,17 +265,60 @@ private fun App() {
     fun loadApps(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
         val q = appliedQuery
         if (!force && appsLoadedFor == q && appsState is Loadable.Ready) return
+        appsLoadingMore = false
+        appsMoreFailed = false
+        val cached = cache.apps(q)
+        if (cached != null) {
+            appsOffset = cached.page.items.size
+            appsHasMore = appsOffset < cached.page.total
+        }
         loadTab(
             force = force,
             refreshStale = refreshStale,
             notify = notify,
-            cached = cache.apps(q),
+            cached = cached,
             previousReady = appsState is Loadable.Ready,
             setState = { appsState = it },
-            fetch = { Catalog.apps(q) },
+            fetch = {
+                Catalog.apps(q).also { page ->
+                    appsOffset = page.items.size
+                    appsHasMore = appsOffset < page.total
+                }
+            },
             save = { cache.saveApps(q, it) },
             markLoaded = { appsLoadedFor = q },
         )
+    }
+
+    fun loadMoreApps() {
+        if (appsLoadingMore || appsMoreFailed || !appsHasMore) return
+        val state = appsState as? Loadable.Ready ?: return
+        if (appsOffset >= state.page.total) {
+            appsHasMore = false
+            return
+        }
+        val q = appliedQuery
+        val offset = appsOffset
+        appsLoadingMore = true
+        scope.launch {
+            try {
+                val page = Catalog.apps(q, offset)
+                if (isActive && q == appliedQuery) {
+                    val current = (appsState as? Loadable.Ready)?.page?.items.orEmpty()
+                    val seen = current.mapTo(HashSet()) { it.pkg }
+                    val merged = current + page.items.filter { seen.add(it.pkg) }
+                    appsState = Loadable.Ready(CatalogPage(merged, page.total))
+                    appsOffset = offset + page.items.size
+                    appsHasMore = page.items.isNotEmpty() && appsOffset < page.total
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (isActive && q == appliedQuery) appsMoreFailed = true
+            } finally {
+                if (isActive) appsLoadingMore = false
+            }
+        }
     }
 
     fun loadBundles(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
@@ -435,6 +483,12 @@ private fun App() {
     }
 
     fun openBundle(bundle: Bundle, pkg: String?) {
+        if (open?.id == bundle.id) {
+            open = null
+            detailJob.value?.cancel()
+            refreshingDetail = false
+            return
+        }
         open = bundle
         detailPackage = pkg
         patchView = null
@@ -456,8 +510,13 @@ private fun App() {
     }
 
     fun openAppBundle(bundle: Bundle) {
+        if (appBundle?.id == bundle.id) {
+            appBundle = null
+            appBundleJob.value?.cancel()
+            refreshingAppBundle = false
+            return
+        }
         appBundle = bundle
-        patchView = null
         val pkg = appDetail?.pkg
         appBundleState = cache.detail(bundle.id, pkg)?.let { Loadable.Ready(it.page) } ?: Loadable.Loading
         loadBundlePatches(bundle, pkg, appMode = true)
@@ -588,15 +647,10 @@ private fun App() {
         val wide = maxWidth >= DetailBreakpoint
         val showingPatch = patchView != null
         val showingApp = appDetail != null
-        val sheetBundle = appBundle ?: if (!wide && tab == Tab.Bundles) open else null
-        val sheetAppMode = appBundle != null
-        val sheetVisible = sheetBundle != null && !showingPatch
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
         val pageTitle = when {
             showingPatch -> "Patch"
             showingApp -> appDetail!!.name
-            else -> tab.label
+            else -> "Patch Explorer"
         }
         val pageSubtitle = when {
             showingPatch || showingApp -> ""
@@ -629,6 +683,7 @@ private fun App() {
                     onRefresh = { refresh() },
                     onBack = backAction,
                     showRefresh = !showingPatch,
+                    brand = backAction == null,
                 )
             },
             bottomBar = {
@@ -692,14 +747,38 @@ private fun App() {
                         showingApp -> AppDetailPane(
                             app = appDetail!!,
                             state = appDetailState,
+                            expanded = appBundle,
+                            patches = appBundleState,
+                            refreshingPatches = refreshingAppBundle,
                             onRetry = { loadAppBundles(appDetail!!, force = true) },
-                            onOpenBundle = { openAppBundle(it) },
+                            onToggleBundle = { openAppBundle(it) },
+                            onRetryPatches = {
+                                appBundle?.let {
+                                    loadBundlePatches(
+                                        it,
+                                        appDetail?.pkg,
+                                        appMode = true,
+                                        force = true,
+                                        notify = true,
+                                    )
+                                }
+                            },
+                            onOpenPatch = { patch ->
+                                patchView = PatchView(patch, appBundle)
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                         else -> when (tab) {
                             Tab.Apps -> AppsPane(
                                 state = appsState,
                                 query = appliedQuery,
+                                hasMore = appsHasMore,
+                                loadingMore = appsLoadingMore,
+                                moreFailed = appsMoreFailed,
+                                onLoadMore = {
+                                    appsMoreFailed = false
+                                    loadMoreApps()
+                                },
                                 onRetry = { loadApps(force = true) },
                                 onClearQuery = { clearQuery() },
                                 onOpenApp = { openApp(it) },
@@ -748,6 +827,25 @@ private fun App() {
                                         onClearQuery = { clearQuery() },
                                         onOpen = { openBundle(it, packageFilter) },
                                         modifier = Modifier.fillMaxSize(),
+                                        accordion = true,
+                                        expandedId = open?.id,
+                                        patches = detailState,
+                                        refreshingPatches = refreshingDetail,
+                                        pkg = detailPackage.orEmpty(),
+                                        onRetryPatches = {
+                                            open?.let {
+                                                loadBundlePatches(
+                                                    it,
+                                                    detailPackage,
+                                                    appMode = false,
+                                                    force = true,
+                                                    notify = true,
+                                                )
+                                            }
+                                        },
+                                        onOpenPatch = { patch ->
+                                            patchView = PatchView(patch, open)
+                                        },
                                     )
                                 }
                             }
@@ -764,58 +862,6 @@ private fun App() {
             }
         }
 
-        if (sheetVisible && sheetBundle != null) {
-            ModalBottomSheet(
-                onDismissRequest = { closeTopDetail() },
-                sheetState = sheetState,
-                dragHandle = { BottomSheetDefaults.DragHandle() },
-            ) {
-                BundleSheet(
-                    bundle = sheetBundle,
-                    state = if (sheetAppMode) appBundleState else detailState,
-                    refreshing = if (sheetAppMode) refreshingAppBundle else refreshingDetail,
-                    onRefresh = {
-                        if (sheetAppMode) {
-                            loadBundlePatches(
-                                sheetBundle,
-                                appDetail?.pkg,
-                                appMode = true,
-                                force = true,
-                                notify = true,
-                            )
-                        } else {
-                            loadBundlePatches(
-                                sheetBundle,
-                                detailPackage,
-                                appMode = false,
-                                force = true,
-                                notify = true,
-                            )
-                        }
-                    },
-                    onRetry = {
-                        if (sheetAppMode) {
-                            loadBundlePatches(sheetBundle, appDetail?.pkg, appMode = true, force = true)
-                        } else {
-                            loadBundlePatches(sheetBundle, detailPackage, appMode = false, force = true)
-                        }
-                    },
-                    onOpenPatch = { patch ->
-                        val fromApp = sheetAppMode
-                        if (fromApp) {
-                            appBundle = null
-                            appBundleJob.value?.cancel()
-                            refreshingAppBundle = false
-                        } else {
-                            open = null
-                            detailJob.value?.cancel()
-                            refreshingDetail = false
-                        }
-                        patchView = PatchView(patch, sheetBundle)
-                    },
-                )
-            }
-        }
     }
 }
 
@@ -1006,6 +1052,10 @@ private fun BundleFilterRow(
 private fun AppsPane(
     state: Loadable<CatalogApp>,
     query: String,
+    hasMore: Boolean,
+    loadingMore: Boolean,
+    moreFailed: Boolean,
+    onLoadMore: () -> Unit,
     onRetry: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenApp: (CatalogApp) -> Unit,
@@ -1032,6 +1082,10 @@ private fun AppsPane(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     AppList(
                         apps = apps,
+                        hasMore = hasMore,
+                        loadingMore = loadingMore,
+                        moreFailed = moreFailed,
+                        onLoadMore = onLoadMore,
                         onOpen = onOpenApp,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
                     )
@@ -1094,6 +1148,13 @@ private fun BundlePane(
     onClearQuery: () -> Unit,
     onOpen: (Bundle) -> Unit,
     modifier: Modifier,
+    accordion: Boolean = false,
+    expandedId: String? = null,
+    patches: Loadable<Patch> = Loadable.Loading,
+    refreshingPatches: Boolean = false,
+    pkg: String = "",
+    onRetryPatches: () -> Unit = onRetry,
+    onOpenPatch: (Patch) -> Unit = {},
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
@@ -1136,6 +1197,19 @@ private fun BundlePane(
                     message = panel.message,
                     actionLabel = panel.actionLabel,
                     onAction = panel.action,
+                    modifier = modifier,
+                )
+            } else if (accordion) {
+                BundleAccordionList(
+                    bundles = visible,
+                    expandedId = expandedId,
+                    state = patches,
+                    refreshing = refreshingPatches,
+                    pkg = pkg,
+                    appName = null,
+                    onToggle = onOpen,
+                    onRetry = onRetryPatches,
+                    onOpenPatch = onOpenPatch,
                     modifier = modifier,
                 )
             } else {
@@ -1202,8 +1276,13 @@ private fun PatchPane(
 private fun AppDetailPane(
     app: CatalogApp,
     state: Loadable<Bundle>,
+    expanded: Bundle?,
+    patches: Loadable<Patch>,
+    refreshingPatches: Boolean,
     onRetry: () -> Unit,
-    onOpenBundle: (Bundle) -> Unit,
+    onToggleBundle: (Bundle) -> Unit,
+    onRetryPatches: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
     modifier: Modifier,
 ) {
     val bundles = (state as? Loadable.Ready)?.page?.items.orEmpty()
@@ -1222,11 +1301,7 @@ private fun AppDetailPane(
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (state is Loadable.Ready) {
-                            countText(latest.size, "bundle", "bundles")
-                        } else {
-                            "Bundles"
-                        },
+                        countText(app.patchCount, "patch", "patches"),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1258,98 +1333,17 @@ private fun AppDetailPane(
                     modifier = Modifier.weight(1f),
                 )
             } else {
-                BundleList(
+                BundleAccordionList(
                     bundles = latest,
-                    selectedId = null,
-                    onClick = onOpenBundle,
+                    expandedId = expanded?.id,
+                    state = patches,
+                    refreshing = refreshingPatches,
+                    pkg = app.pkg,
+                    appName = app.name,
+                    onToggle = onToggleBundle,
+                    onRetry = onRetryPatches,
+                    onOpenPatch = onOpenPatch,
                     modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BundleSheet(
-    bundle: Bundle,
-    state: Loadable<Patch>,
-    refreshing: Boolean,
-    onRefresh: () -> Unit,
-    onRetry: () -> Unit,
-    onOpenPatch: (Patch) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AppIcon(bundle.source, bundle.iconUrl, size = 56.dp, corner = 18.dp)
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        bundle.source,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        bundle.version + " · " + countText(bundle.patches, "patch", "patches"),
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(onClick = onRefresh, enabled = !refreshing) {
-                    if (refreshing) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh patches")
-                    }
-                }
-            }
-        }
-        PatchListBody(
-            bundle = bundle,
-            state = state,
-            onRetry = onRetry,
-            onOpenPatch = onOpenPatch,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-@Composable
-private fun PatchListBody(
-    bundle: Bundle,
-    state: Loadable<Patch>,
-    onRetry: () -> Unit,
-    onOpenPatch: (Patch) -> Unit,
-    modifier: Modifier,
-) {
-    when (state) {
-        Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
-        is Loadable.Failed -> ErrorPanel("Couldn’t load patches", state.reason, onRetry, modifier)
-        is Loadable.Ready -> {
-            val patches = state.page.items
-            if (patches.isEmpty()) {
-                StatePanel(
-                    icon = Icons.Filled.Build,
-                    title = "No patches in this bundle",
-                    message = "This release doesn’t list any patches.",
-                    modifier = modifier,
-                )
-            } else {
-                PatchFeed(
-                    patches = patches,
-                    showContext = false,
-                    onOpen = onOpenPatch,
-                    modifier = modifier,
                 )
             }
         }
@@ -1537,6 +1531,10 @@ private fun BundleHeader(
 @Composable
 private fun AppList(
     apps: List<CatalogApp>,
+    hasMore: Boolean,
+    loadingMore: Boolean,
+    moreFailed: Boolean,
+    onLoadMore: () -> Unit,
     onOpen: (CatalogApp) -> Unit,
     modifier: Modifier,
 ) {
@@ -1544,7 +1542,7 @@ private fun AppList(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        itemsIndexed(apps, key = { index, app -> "${app.pkg}:$index" }) { index, app ->
+        itemsIndexed(apps, key = { _, app -> app.pkg }) { index, app ->
             SegmentedListItem(
                 onClick = { onOpen(app) },
                 shapes = ListItemDefaults.segmentedShapes(index, apps.size),
@@ -1586,6 +1584,238 @@ private fun AppList(
                 )
             }
             Spacer(Modifier.height(SegmentGap))
+        }
+        if (hasMore) {
+            item(key = "apps-more") {
+                Box(
+                    Modifier.fillMaxWidth().padding(vertical = 20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (moreFailed) {
+                        FilledTonalButton(onClick = onLoadMore) { Text("Retry") }
+                    } else {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        LaunchedEffect(apps.size) {
+                            if (!loadingMore) onLoadMore()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BundleAccordionList(
+    bundles: List<Bundle>,
+    expandedId: String?,
+    state: Loadable<Patch>,
+    refreshing: Boolean,
+    pkg: String,
+    appName: String?,
+    onToggle: (Bundle) -> Unit,
+    onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
+    modifier: Modifier,
+) {
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        bundles.forEachIndexed { index, bundle ->
+            val expanded = expandedId == bundle.id
+            item(key = "bundle:${bundle.id}") {
+                Column {
+                    SegmentedListItem(
+                        onClick = { onToggle(bundle) },
+                        shapes = ListItemDefaults.segmentedShapes(index, bundles.size),
+                        colors = ListItemDefaults.segmentedColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
+                        leadingContent = { AppIcon(bundle.source, bundle.iconUrl) },
+                        trailingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    bundle.version,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Icon(
+                                    if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    contentDescription = if (expanded) "Collapse" else "Expand",
+                                )
+                            }
+                        },
+                    ) {
+                        Text(
+                            bundle.source,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!expanded) Spacer(Modifier.height(SegmentGap))
+                }
+            }
+            if (expanded) {
+                item(key = "expansion:${bundle.id}") {
+                    Box(Modifier.padding(top = 6.dp)) {
+                        BundleExpansion(
+                            bundle = bundle,
+                            state = state,
+                            refreshing = refreshing,
+                            pkg = pkg,
+                            appName = appName,
+                            onRetry = onRetry,
+                        )
+                    }
+                }
+                if (state is Loadable.Ready && state.page.items.isNotEmpty()) {
+                    itemsIndexed(
+                        state.page.items,
+                        key = { patchIndex, patch -> "${bundle.id}:${patch.name}:$patchIndex" },
+                    ) { _, patch ->
+                        PatchRow(
+                            patch = patch,
+                            showApp = appName == null,
+                            onClick = { onOpenPatch(patch) },
+                            modifier = Modifier.padding(vertical = 1.dp),
+                        )
+                    }
+                }
+                item(key = "gap:${bundle.id}") { Spacer(Modifier.height(SegmentGap)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BundleExpansion(
+    bundle: Bundle,
+    state: Loadable<Patch>,
+    refreshing: Boolean,
+    pkg: String,
+    appName: String?,
+    onRetry: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            BundleActions(bundle = bundle, pkg = pkg)
+            if (refreshing) {
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            when (state) {
+                Loadable.Loading -> {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "Loading patches…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                is Loadable.Failed -> {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        friendlyError(state.reason),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TextButton(onClick = onRetry) { Text("Try again") }
+                }
+                is Loadable.Ready -> {
+                    val patches = state.page.items
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        countText(patches.size, "patch", "patches") +
+                            if (appName != null) " for $appName" else "",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (patches.isEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "This bundle has no patches for this app.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BundleActions(bundle: Bundle, pkg: String) {
+    val context = LocalContext.current
+    val repo = bundle.sourceUrl
+    val morphe = morpheAddUrl(bundle, pkg)
+    if (repo.isBlank() && morphe == null) return
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (repo.isNotBlank()) {
+            FilledTonalButton(
+                onClick = { openUrl(context, repo) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (githubRepo(repo) != null) "GitHub" else "Source", maxLines = 1)
+            }
+        }
+        if (morphe != null) {
+            Button(
+                onClick = { openUrl(context, morphe) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Add to Morphe", maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatchRow(
+    patch: Patch,
+    showApp: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Text(
+                patch.name,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (patch.description.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    patch.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (showApp && patch.app.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    patch.app,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -1723,6 +1953,7 @@ private fun PageHeader(
     onRefresh: () -> Unit,
     onBack: (() -> Unit)? = null,
     showRefresh: Boolean = true,
+    brand: Boolean = false,
 ) {
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
@@ -1743,17 +1974,35 @@ private fun PageHeader(
                     .weight(1f)
                     .padding(start = if (onBack != null) 4.dp else 0.dp),
             ) {
-                Text(
-                    title,
-                    style = if (onBack == null) {
-                        MaterialTheme.typography.headlineMedium
-                    } else {
-                        MaterialTheme.typography.titleLarge
-                    },
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = if (onBack != null) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (brand) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_logo),
+                            contentDescription = null,
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        title,
+                        style = if (onBack == null) {
+                            MaterialTheme.typography.headlineMedium
+                        } else {
+                            MaterialTheme.typography.titleLarge
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (subtitle.isNotBlank()) {
                     Text(
                         subtitle,

@@ -137,9 +137,9 @@ object Catalog {
         )
     }
 
-    suspend fun apps(query: String): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
+    suspend fun apps(query: String, offset: Int = 0): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
-        val root = get("/apps?q=$q&channel=latest&limit=100&sort=patch_count&order=desc")
+        val root = get("/apps?q=$q&channel=latest&limit=100&sort=patch_count&order=desc&offset=$offset")
         val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
         val items = (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
@@ -165,6 +165,7 @@ object Catalog {
             val page = cursor?.let { "&page_cursor=$it" } ?: ""
             val root = get("/catalog/patches?bundle_id=$bundleId&generation=$gen&limit=100&compact=true$pkg$page")
             val rows = root.optJSONArray("rows") ?: return@withContext out
+            if (rows.length() == 0) return@withContext out
             out += parsePatches(rows)
             cursor = if (root.isNull("next_cursor")) null else root.optString("next_cursor")
             if (cursor == null) return@withContext out
