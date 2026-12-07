@@ -37,7 +37,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RectangleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -65,6 +64,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -89,6 +89,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -1511,6 +1512,14 @@ private fun BundleAccordionList(
 ) {
     val topShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     val bottomShape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+    val topShapes = ListItemShapes(
+        shape = topShape,
+        selectedShape = topShape,
+        pressedShape = topShape,
+        focusedShape = topShape,
+        hoveredShape = topShape,
+        draggedShape = topShape,
+    )
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -1523,7 +1532,7 @@ private fun BundleAccordionList(
                         onClick = { onToggle(bundle) },
                         // Expanded, only the top corners stay round so the
                         // content below reads as one card, not a second one.
-                        shapes = if (expanded) topShape else ListItemDefaults.segmentedShapes(index, bundles.size),
+                        shapes = if (expanded) topShapes else ListItemDefaults.segmentedShapes(index, bundles.size),
                         colors = ListItemDefaults.segmentedColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ),
