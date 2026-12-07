@@ -762,6 +762,7 @@ private fun App() {
                     }
                 }
             }
+        }
 
         if (sheetVisible && sheetBundle != null) {
             ModalBottomSheet(
