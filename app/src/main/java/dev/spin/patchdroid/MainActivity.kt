@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,14 +20,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -50,10 +54,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBar
 import androidx.compose.material3.SegmentedListItem
@@ -61,7 +64,6 @@ import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,10 +75,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -132,7 +134,6 @@ private data class EmptyPanel(
 @Composable
 private fun App() {
     val scope = rememberCoroutineScope()
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var query by rememberSaveable { mutableStateOf("") }
     var appliedQuery by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf(Tab.Apps) }
@@ -298,20 +299,12 @@ private fun App() {
     }
 
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            MediumFlexibleTopAppBar(
-                title = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                subtitle = { Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
-                actions = {
-                    IconButton(onClick = { refresh() }, enabled = !refreshing) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
-                    }
-                },
-                scrollBehavior = scrollBehavior,
+            PageHeader(
+                title = tab.label,
+                subtitle = subtitle,
+                refreshing = refreshing,
+                onRefresh = { refresh() },
             )
         },
         bottomBar = {
@@ -615,7 +608,7 @@ private fun AppsPane(
     onOpenApp: (CatalogApp) -> Unit,
 ) {
     when (state) {
-        Loadable.Loading -> LoadingPanel("Loading apps…")
+        Loadable.Loading -> LoadingList(withIcon = true)
         is Loadable.Failed -> ErrorPanel("Couldn’t load apps", state.reason, onRetry)
         is Loadable.Ready -> {
             val apps = state.page.items
@@ -653,7 +646,7 @@ private fun PatchesPane(
     onClearQuery: () -> Unit,
 ) {
     when (state) {
-        Loadable.Loading -> LoadingPanel("Loading patches…")
+        Loadable.Loading -> LoadingList(withIcon = false)
         is Loadable.Failed -> ErrorPanel("Couldn’t load patches", state.reason, onRetry)
         is Loadable.Ready -> {
             val patches = state.page.items
@@ -697,7 +690,7 @@ private fun BundlePane(
     modifier: Modifier,
 ) {
     when (state) {
-        Loadable.Loading -> LoadingPanel("Loading bundles…", modifier)
+        Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
         is Loadable.Failed -> ErrorPanel("Couldn’t load bundles", state.reason, onRetry, modifier)
         is Loadable.Ready -> {
             if (visible.isEmpty()) {
@@ -774,7 +767,7 @@ private fun PatchPane(
         HorizontalDivider()
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state) {
-                Loadable.Loading -> LoadingPanel("Loading patches…")
+                Loadable.Loading -> LoadingList(withIcon = false)
                 is Loadable.Failed -> ErrorPanel("Couldn’t load patches", state.reason, onRetry)
                 is Loadable.Ready -> {
                     val patches = state.page.items
@@ -1026,16 +1019,112 @@ private fun PatchSupporting(patch: Patch) {
 }
 
 @Composable
-private fun LoadingPanel(label: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            LoadingIndicator(Modifier.size(56.dp))
-            Spacer(Modifier.height(16.dp))
-            Text(
-                label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+private fun PageHeader(
+    title: String,
+    subtitle: String,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .heightIn(min = 64.dp)
+                .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onRefresh, enabled = !refreshing) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadingList(
+    withIcon: Boolean,
+    modifier: Modifier = Modifier,
+    rows: Int = 8,
+) {
+    Column(modifier.fillMaxSize()) {
+        LinearProgressIndicator(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        )
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            userScrollEnabled = false,
+        ) {
+            items(rows) { index ->
+                val shapes = ListItemDefaults.segmentedShapes(index, rows)
+                Surface(
+                    modifier = Modifier.fillMaxWidth().height(76.dp),
+                    shape = shapes,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (withIcon) {
+                            Box(
+                                Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.55f)
+                                    .height(12.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.outlineVariant),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.35f)
+                                    .height(8.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            )
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        Box(
+                            Modifier
+                                .width(40.dp)
+                                .height(16.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.outlineVariant),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(SegmentGap))
+            }
         }
     }
 }
