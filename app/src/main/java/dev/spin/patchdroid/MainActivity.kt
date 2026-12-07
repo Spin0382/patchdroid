@@ -13,6 +13,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -48,7 +61,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -88,6 +100,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
@@ -103,6 +116,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -152,6 +166,20 @@ private data class EmptyPanel(
 )
 
 private data class PatchView(val patch: Patch, val bundle: Bundle?)
+
+/** What fills the content area; carries its own data so an exit animation
+ *  never reads a screen that was already cleared. */
+private sealed interface Screen {
+    data class Feed(val tab: Tab) : Screen
+    data class AppDetail(val app: CatalogApp) : Screen
+    data class PatchDetail(val patch: Patch, val bundle: Bundle?) : Screen
+}
+
+private fun Screen.depth(): Int = when (this) {
+    is Screen.Feed -> 0
+    is Screen.AppDetail -> 1
+    is Screen.PatchDetail -> 2
+}
 
 @Composable
 private fun App() {
@@ -643,10 +671,18 @@ private fun App() {
     val visibleBundles = latestBundleItems
         .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
 
+    val screen: Screen = when {
+        patchView != null -> Screen.PatchDetail(patchView!!.patch, patchView!!.bundle)
+        appDetail != null -> Screen.AppDetail(appDetail!!)
+        else -> Screen.Feed(tab)
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= DetailBreakpoint
         val showingPatch = patchView != null
         val showingApp = appDetail != null
+        // One identity: the app being browsed, else the brand.
+        val headerApp = if (showingApp) appDetail!! else null
         val pageTitle = when {
             showingPatch -> "Patch"
             showingApp -> appDetail!!.name
@@ -678,6 +714,7 @@ private fun App() {
                 PageHeader(
                     title = pageTitle,
                     subtitle = pageSubtitle,
+                    app = headerApp,
                     refreshing = pageRefreshing,
                     onRefresh = { refresh() },
                     onBack = backAction,
@@ -708,7 +745,15 @@ private fun App() {
                         placeholder = { Text(searchHint(tab)) },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         trailingIcon = {
-                            if (query.isNotEmpty()) {
+                            AnimatedVisibility(
+                                visible = query.isNotEmpty(),
+                                enter = scaleIn(
+                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                ) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+                                exit = scaleOut(
+                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+                            ) {
                                 IconButton(onClick = { clearQuery() }) {
                                     Icon(Icons.Filled.Close, contentDescription = "Clear search")
                                 }
@@ -736,26 +781,49 @@ private fun App() {
                     }
                 }
 
-                Box(Modifier.fillMaxWidth().weight(1f)) {
-                    when {
-                        showingPatch -> PatchDetailPane(
-                            patch = patchView!!.patch,
-                            bundle = patchView!!.bundle,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        showingApp -> AppDetailPane(
-                            app = appDetail!!,
+                AnimatedContent(
+                    targetState = screen,
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    transitionSpec = {
+                        val motion = MaterialTheme.motionScheme
+                        val fade = motion.defaultEffectsSpec<Float>()
+                        val spatial = motion.defaultSpatialSpec<IntOffset>()
+                        val tabSwitch = initialState is Screen.Feed && targetState is Screen.Feed
+                        if (tabSwitch) {
+                            fadeIn(motion.fastEffectsSpec<Float>()) togetherWith
+                                fadeOut(motion.fastEffectsSpec<Float>())
+                        } else {
+                            val forward = targetState.depth() > initialState.depth()
+                            (slideInHorizontally(spatial) { width ->
+                                if (forward) width / 6 else -width / 6
+                            } + fadeIn(fade)) togetherWith
+                                (slideOutHorizontally(spatial) { width ->
+                                    if (forward) -width / 6 else width / 6
+                                } + fadeOut(fade))
+                        }
+                    },
+                    label = "screen",
+                ) { current ->
+                    Box(Modifier.fillMaxSize()) {
+                        when (current) {
+                            is Screen.PatchDetail -> PatchDetailPane(
+                                patch = current.patch,
+                                bundle = current.bundle,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            is Screen.AppDetail -> AppDetailPane(
+                                app = current.app,
                             state = appDetailState,
                             expanded = appBundle,
                             patches = appBundleState,
                             refreshingPatches = refreshingAppBundle,
-                            onRetry = { loadAppBundles(appDetail!!, force = true) },
+                            onRetry = { loadAppBundles(current.app, force = true) },
                             onToggleBundle = { openAppBundle(it) },
                             onRetryPatches = {
                                 appBundle?.let {
                                     loadBundlePatches(
                                         it,
-                                        appDetail?.pkg,
+                                        current.app.pkg,
                                         appMode = true,
                                         force = true,
                                         notify = true,
@@ -767,7 +835,7 @@ private fun App() {
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
-                        else -> when (tab) {
+                        is Screen.Feed -> when (current.tab) {
                             Tab.Apps -> AppsPane(
                                 state = appsState,
                                 query = appliedQuery,
@@ -850,6 +918,7 @@ private fun App() {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1528,6 +1597,14 @@ private fun BundleAccordionList(
             val expanded = expandedId == bundle.id
             item(key = "bundle:${bundle.id}") {
                 Column {
+                    // One continuous card: the expansion is inside the same
+                    // item, so opening it grows the card instead of popping
+                    // separate rows into the list.
+                    val chevron by animateFloatAsState(
+                        targetValue = if (expanded) 180f else 0f,
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        label = "chevron",
+                    )
                     SegmentedListItem(
                         onClick = { onToggle(bundle) },
                         // Expanded, only the top corners stay round so the
@@ -1546,8 +1623,9 @@ private fun BundleAccordionList(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Icon(
-                                    if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                    Icons.Filled.KeyboardArrowDown,
                                     contentDescription = if (expanded) "Collapse" else "Expand",
+                                    modifier = Modifier.rotate(chevron),
                                 )
                             }
                         },
@@ -1560,33 +1638,38 @@ private fun BundleAccordionList(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (!expanded) Spacer(Modifier.height(SegmentGap))
+                    AnimatedVisibility(
+                        visible = expanded,
+                        enter = expandVertically(
+                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+                        exit = shrinkVertically(
+                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                        ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+                        label = "expansion",
+                    ) {
+                        Column {
+                            val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
+                            BundleExpansion(
+                                bundle = bundle,
+                                state = state,
+                                refreshing = refreshing,
+                                pkg = pkg,
+                                onRetry = onRetry,
+                                bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+                            )
+                            rows.forEachIndexed { i, patch ->
+                                PatchRow(
+                                    patch = patch,
+                                    showApp = pkg.isBlank(),
+                                    shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
+                                    onClick = { onOpenPatch(patch) },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(SegmentGap))
                 }
-            }
-            if (expanded) {
-                val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
-                val keys = buildMap {
-                    rows.forEach { patch -> putIfAbsent(patch, size) }
-                }
-                item(key = "expansion:${bundle.id}") {
-                    BundleExpansion(
-                        bundle = bundle,
-                        state = state,
-                        refreshing = refreshing,
-                        pkg = pkg,
-                        onRetry = onRetry,
-                        bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
-                    )
-                }
-                itemsIndexed(rows, key = { _, patch -> keys.getValue(patch) }) { i, patch ->
-                    PatchRow(
-                        patch = patch,
-                        showApp = pkg.isBlank(),
-                        shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
-                        onClick = { onOpenPatch(patch) },
-                    )
-                }
-                item { Spacer(Modifier.height(SegmentGap)) }
             }
         }
     }
@@ -1862,6 +1945,7 @@ private fun PatchSupporting(patch: Patch) {
 private fun PageHeader(
     title: String,
     subtitle: String,
+    app: CatalogApp?,
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onBack: (() -> Unit)? = null,
@@ -1874,7 +1958,12 @@ private fun PageHeader(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .heightIn(min = 64.dp)
-                .padding(start = if (onBack != null) 4.dp else 16.dp, end = 4.dp, top = 6.dp, bottom = 4.dp),
+                .padding(
+                    start = if (onBack != null) 4.dp else 16.dp,
+                    end = if (app != null) 16.dp else 4.dp,
+                    top = 6.dp,
+                    bottom = 8.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onBack != null) {
@@ -1882,60 +1971,118 @@ private fun PageHeader(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
             }
-            Column(
-                Modifier
-                    .weight(1f)
-                    .padding(start = if (onBack != null) 4.dp else 0.dp),
-            ) {
-                if (brand) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_logo),
-                            contentDescription = null,
-                            modifier = Modifier.size(34.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
+            if (app != null) {
+                HeaderAppIdentity(
+                    app = app,
+                    refreshing = refreshing,
+                    onRefresh = onRefresh,
+                    showRefresh = showRefresh,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(start = if (onBack != null) 4.dp else 0.dp),
+                ) {
+                    if (brand) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_logo),
+                                contentDescription = null,
+                                modifier = Modifier.size(34.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
                         Text(
                             title,
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = if (onBack == null) {
+                                MaterialTheme.typography.headlineMedium
+                            } else {
+                                MaterialTheme.typography.titleLarge
+                            },
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                } else {
-                    Text(
-                        title,
-                        style = if (onBack == null) {
-                            MaterialTheme.typography.headlineMedium
-                        } else {
-                            MaterialTheme.typography.titleLarge
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (showRefresh) {
+                    RefreshAction(refreshing = refreshing, onRefresh = onRefresh)
                 }
             }
+        }
+    }
+}
+
+/** The app card, compressed into the top bar: logo and name, no counts. */
+@Composable
+private fun HeaderAppIdentity(
+    app: CatalogApp,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    showRefresh: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppIcon(app.name, app.iconUrl, size = 40.dp, corner = 10.dp)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                app.name,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             if (showRefresh) {
-                if (refreshing) {
-                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    }
-                } else {
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
-                    }
-                }
+                RefreshAction(refreshing = refreshing, onRefresh = onRefresh)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RefreshAction(refreshing: Boolean, onRefresh: () -> Unit) {
+    Crossfade(
+        targetState = refreshing,
+        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+        label = "refresh",
+    ) { busy ->
+        if (busy) {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        } else {
+            IconButton(onClick = onRefresh) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
             }
         }
     }
@@ -2116,24 +2263,30 @@ private fun AppIcon(
         shape = RoundedCornerShape(corner),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    initialOf(name),
-                    style = if (size >= 48.dp) {
-                        MaterialTheme.typography.headlineSmall
-                    } else {
-                        MaterialTheme.typography.titleMedium
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Crossfade(
+            targetState = bitmap,
+            animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+            label = "icon",
+        ) { image ->
+            if (image != null) {
+                Image(
+                    bitmap = image,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
                 )
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        initialOf(name),
+                        style = if (size >= 48.dp) {
+                            MaterialTheme.typography.headlineSmall
+                        } else {
+                            MaterialTheme.typography.titleMedium
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
