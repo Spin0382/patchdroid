@@ -141,6 +141,7 @@ private fun App() {
     var packageLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var formats by remember { mutableStateOf(setOf<String>()) }
     var open by remember { mutableStateOf<Bundle?>(null) }
+    var detailPackage by remember { mutableStateOf<String?>(null) }
     var appsState by remember { mutableStateOf<Loadable<CatalogApp>>(Loadable.Loading) }
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
     var patchesState by remember { mutableStateOf<Loadable<Patch>>(Loadable.Loading) }
@@ -193,13 +194,14 @@ private fun App() {
         }
     }
 
-    fun openBundle(bundle: Bundle) {
+    fun openBundle(bundle: Bundle, pkg: String? = packageFilter) {
         detailJob.value?.cancel()
         open = bundle
+        detailPackage = pkg
         detailState = Loadable.Loading
         detailJob.value = scope.launch {
             try {
-                val list = Catalog.patches(bundle.id)
+                val list = Catalog.patches(bundle.id, pkg)
                 if (isActive && open?.id == bundle.id) {
                     detailState = Loadable.Ready(CatalogPage(list, list.size))
                 }
@@ -292,7 +294,7 @@ private fun App() {
 
     fun refresh() {
         val current = open
-        if (tab == Tab.Bundles && current != null) openBundle(current) else search(tab)
+        if (tab == Tab.Bundles && current != null) openBundle(current, detailPackage) else search(tab)
     }
 
     Scaffold(
@@ -404,7 +406,7 @@ private fun App() {
                                         state = detailState,
                                         wide = true,
                                         onBack = { open = null },
-                                        onRetry = { selected?.let { openBundle(it) } },
+                                        onRetry = { selected?.let { openBundle(it, detailPackage) } },
                                         modifier = Modifier.weight(0.58f),
                                     )
                                 }
@@ -428,7 +430,7 @@ private fun App() {
                                     state = detailState,
                                     wide = false,
                                     onBack = { open = null },
-                                    onRetry = { openBundle(selected) },
+                                    onRetry = { openBundle(selected, detailPackage) },
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
@@ -482,10 +484,11 @@ private fun bundlesStatus(
     is Loadable.Ready -> {
         val page = state.page
         when {
-            packageLabel != null -> if (visible.isEmpty()) {
-                "No bundles for $packageLabel"
-            } else {
-                "$packageLabel · ${countText(visible.size, "bundle", "bundles")}"
+            packageLabel != null -> when {
+                visible.isEmpty() -> "No bundles for $packageLabel"
+                formats.isEmpty() && page.total > page.items.size ->
+                    "$packageLabel · ${formatCount(visible.size)} of ${countText(page.total, "bundle", "bundles")}"
+                else -> "$packageLabel · ${countText(visible.size, "bundle", "bundles")}"
             }
             formats.isNotEmpty() -> if (visible.isEmpty()) {
                 "No bundles with those formats"
@@ -495,7 +498,12 @@ private fun bundlesStatus(
             query.isNotBlank() -> if (visible.isEmpty()) {
                 "No bundles for “$query”"
             } else {
-                "${countText(visible.size, "bundle", "bundles")} for “$query”"
+                val loaded = if (formats.isEmpty() && page.total > page.items.size) {
+                    "${formatCount(visible.size)} of ${countText(page.total, "bundle", "bundles")}"
+                } else {
+                    countText(visible.size, "bundle", "bundles")
+                }
+                "$loaded for “$query”"
             }
             page.total > page.items.size ->
                 "${formatCount(page.items.size)} of ${countText(page.total, "bundle", "bundles")}"
@@ -508,12 +516,19 @@ private fun patchesStatus(state: Loadable<Patch>, query: String): String = when 
     Loadable.Loading -> "Contacting catalog…"
     is Loadable.Failed -> "Catalog unavailable"
     is Loadable.Ready -> {
-        val count = state.page.items.size
+        val page = state.page
+        val count = page.items.size
         when {
             count == 0 && query.isBlank() -> "No patches in the index"
             count == 0 -> "No patches for “$query”"
-            query.isBlank() -> countText(count, "patch", "patches")
-            else -> "${countText(count, "patch", "patches")} for “$query”"
+            else -> {
+                val loaded = if (page.total > count) {
+                    "${formatCount(count)} of ${countText(page.total, "patch", "patches")}"
+                } else {
+                    countText(count, "patch", "patches")
+                }
+                if (query.isBlank()) loaded else "$loaded for “$query”"
+            }
         }
     }
 }

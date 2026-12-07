@@ -126,13 +126,16 @@ object Catalog {
         CatalogPage(items, root.optInt("total", items.size))
     }
 
-    suspend fun patches(bundleId: String): List<Patch> = withContext(Dispatchers.IO) {
+    suspend fun patches(bundleId: String, packageName: String? = null): List<Patch> = withContext(Dispatchers.IO) {
         val gen = generation()
+        val pkg = packageName?.takeIf { it.isNotBlank() }
+            ?.let { "&package=" + URLEncoder.encode(it, "UTF-8") }
+            .orEmpty()
         val out = mutableListOf<Patch>()
         var cursor: String? = null
         repeat(8) {
             val page = cursor?.let { "&page_cursor=$it" } ?: ""
-            val root = get("/catalog/patches?bundle_id=$bundleId&generation=$gen&limit=100&compact=true$page")
+            val root = get("/catalog/patches?bundle_id=$bundleId&generation=$gen&limit=100&compact=true$pkg$page")
             val rows = root.optJSONArray("rows") ?: return@withContext out
             out += parsePatches(rows)
             cursor = if (root.isNull("next_cursor")) null else root.optString("next_cursor")
