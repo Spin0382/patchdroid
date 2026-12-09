@@ -688,6 +688,12 @@ private fun App() {
             null
         }
         val showSearch = !showingPatch && !showingApp
+        // Specs are read here, not in transitionSpec: that lambda is not a
+        // composable scope and cannot touch MaterialTheme.
+        val motion = MaterialTheme.motionScheme
+        val tabFade = motion.fastEffectsSpec<Float>()
+        val screenFade = motion.defaultEffectsSpec<Float>()
+        val screenSlide = motion.defaultSpatialSpec<IntOffset>()
 
         Scaffold(
             topBar = {
@@ -765,21 +771,17 @@ private fun App() {
                     targetState = screen,
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     transitionSpec = {
-                        val motion = MaterialTheme.motionScheme
-                        val fade = motion.defaultEffectsSpec<Float>()
-                        val spatial = motion.defaultSpatialSpec<IntOffset>()
                         val tabSwitch = initialState is Screen.Feed && targetState is Screen.Feed
                         if (tabSwitch) {
-                            fadeIn(motion.fastEffectsSpec<Float>()) togetherWith
-                                fadeOut(motion.fastEffectsSpec<Float>())
+                            fadeIn(tabFade) togetherWith fadeOut(tabFade)
                         } else {
                             val forward = targetState.depth() > initialState.depth()
-                            (slideInHorizontally(spatial) { width ->
+                            (slideInHorizontally(screenSlide) { width ->
                                 if (forward) width / 6 else -width / 6
-                            } + fadeIn(fade)) togetherWith
-                                (slideOutHorizontally(spatial) { width ->
+                            } + fadeIn(screenFade)) togetherWith
+                                (slideOutHorizontally(screenSlide) { width ->
                                     if (forward) -width / 6 else width / 6
-                                } + fadeOut(fade))
+                                } + fadeOut(screenFade))
                         }
                     },
                     label = "screen",
