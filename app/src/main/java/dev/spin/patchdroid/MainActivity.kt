@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -1489,11 +1490,7 @@ private fun AppList(
             // in with a spring instead of popping, and reflows when a page
             // above it arrives.
             Column(
-                Modifier.animateItem(
-                    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-                    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                ),
+                itemSpring(),
             ) {
                 SegmentedListItem(
                     onClick = { onOpen(app) },
@@ -1569,17 +1566,11 @@ private fun BundleAccordionList(
     ) {
         bundles.forEachIndexed { index, bundle ->
             val expanded = expandedId == bundle.id
+            // The header and the expanded content are separate items so the
+            // patch rows below stay virtualized; a bundle with hundreds of
+            // patches must not compose them all at once.
             item(key = "bundle:${bundle.id}") {
-                Column(
-                    Modifier.animateItem(
-                        fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-                        placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                        fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                    ),
-                ) {
-                    // One continuous card: the expansion is inside the same
-                    // item, so opening it grows the card instead of popping
-                    // separate rows into the list.
+                Column(itemSpring()) {
                     val chevron by animateFloatAsState(
                         targetValue = if (expanded) 180f else 0f,
                         animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
@@ -1618,42 +1609,50 @@ private fun BundleAccordionList(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    AnimatedVisibility(
-                        visible = expanded,
-                        enter = expandVertically(
-                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                        ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
-                        exit = shrinkVertically(
-                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                        ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
-                        label = "expansion",
-                    ) {
-                        Column {
-                            val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
-                            BundleExpansion(
-                                bundle = bundle,
-                                state = state,
-                                refreshing = refreshing,
-                                pkg = pkg,
-                                onRetry = onRetry,
-                                bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
-                            )
-                            rows.forEachIndexed { i, patch ->
-                                PatchRow(
-                                    patch = patch,
-                                    showApp = pkg.isBlank(),
-                                    shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
-                                    onClick = { onOpenPatch(patch) },
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(SegmentGap))
                 }
+            }
+            if (expanded) {
+                val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
+                item(key = "bundle:${bundle.id}:summary") {
+                    Column(itemSpring()) {
+                        BundleExpansion(
+                            bundle = bundle,
+                            state = state,
+                            refreshing = refreshing,
+                            pkg = pkg,
+                            onRetry = onRetry,
+                            bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+                        )
+                    }
+                }
+                itemsIndexed(
+                    rows,
+                    key = { i, _ -> "bundle:${bundle.id}:patch:$i" },
+                ) { i, patch ->
+                    Column(itemSpring()) {
+                        PatchRow(
+                            patch = patch,
+                            showApp = pkg.isBlank(),
+                            shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
+                            onClick = { onOpenPatch(patch) },
+                        )
+                    }
+                }
+            }
+            item(key = "bundle:${bundle.id}:gap") {
+                Spacer(Modifier.height(SegmentGap))
             }
         }
     }
 }
+
+/** Rows follow the Material springs: they slide and fade, never pop. */
+@Composable
+private fun LazyItemScope.itemSpring(): Modifier = Modifier.animateItem(
+    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+)
 
 @Composable
 private fun BundleExpansion(
@@ -1810,11 +1809,7 @@ private fun BundleList(
         itemsIndexed(bundles, key = { _, bundle -> bundle.id }) { index, bundle ->
             val selected = bundle.id == selectedId
             Column(
-                Modifier.animateItem(
-                    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-                    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                ),
+                itemSpring(),
             ) {
                 SegmentedListItem(
                     onClick = { onClick(bundle) },
@@ -1885,11 +1880,7 @@ private fun PatchFeed(
         // Index in the key: a bundle lists one patch name once per app.
         itemsIndexed(patches, key = { index, patch -> index.toString() }) { index, patch ->
             Column(
-                Modifier.animateItem(
-                    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-                    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                ),
+                itemSpring(),
             ) {
                 SegmentedListItem(
                     onClick = { onOpen(patch) },
@@ -2266,8 +2257,8 @@ private fun AppIcon(
         shape = RoundedCornerShape(corner),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
-        // The downloaded icon lands with a small spring instead of a fade, so
-        // it reads as the same object arriving, not a new row appearing.
+        // The downloaded icon fades in over the placeholder letter, so the row
+        // does not flash as the image arrives.
         Crossfade(
             targetState = bitmap,
             animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
