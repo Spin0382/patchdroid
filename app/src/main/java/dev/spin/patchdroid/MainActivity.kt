@@ -2087,26 +2087,32 @@ private fun HeaderAppIdentity(
 private fun RefreshAction(refreshing: Boolean, onRefresh: () -> Unit) {
     // The refresh glyph keeps turning while a refresh is in flight instead of
     // being swapped for a spinner, so the control reads as one object working.
-    val spin = rememberInfiniteTransition(label = "refresh-spin")
-    val angle by spin.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = keyframes {
-                durationMillis = 900
-                0f at 0
-                360f at 900
-            },
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "refresh-angle",
-    )
+    // The transition only exists while busy: an idle app must not keep a clock
+    // running for an invisible animation.
     IconButton(onClick = onRefresh, enabled = !refreshing) {
-        Icon(
-            Icons.Filled.Refresh,
-            contentDescription = "Refresh catalog",
-            modifier = Modifier.rotate(if (refreshing) angle else 0f),
-        )
+        if (refreshing) {
+            val spin = rememberInfiniteTransition(label = "refresh-spin")
+            val angle by spin.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 900
+                        0f at 0
+                        360f at 900
+                    },
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "refresh-angle",
+            )
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = "Refresh catalog",
+                modifier = Modifier.rotate(angle),
+            )
+        } else {
+            Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
+        }
     }
 }
 
