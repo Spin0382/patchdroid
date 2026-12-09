@@ -2031,12 +2031,9 @@ private fun PageHeader(
                     }
                     // The subtitle counts a list and empties on detail screens.
                     // Fade it with the row so the header does not jump taller.
-                    AnimatedContent(
+                    Crossfade(
                         targetState = subtitle,
-                        transitionSpec = {
-                            fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) togetherWith
-                                fadeOut(MaterialTheme.motionScheme.fastEffectsSpec())
-                        },
+                        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
                         label = "subtitle",
                     ) { text ->
                         if (text.isNotBlank()) {
