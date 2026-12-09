@@ -310,7 +310,9 @@ private fun App() {
                     }
                 }
             } finally {
-                if (isActive) refreshingTab = false
+                // Only the loader that owns the flag clears it: a cancelled or
+                // superseded job must not turn off a newer load's indicator.
+                if (generation == searchGeneration) refreshingTab = false
             }
         }
     }
@@ -325,8 +327,8 @@ private fun App() {
             cached = cache.apps(q),
             previousReady = appsState is Loadable.Ready,
             setState = { appsState = it },
-            fetch = { Catalog.apps(q) },
-            fetchMore = { offset -> Catalog.apps(q, offset) },
+            fetch = { Catalog.apps(q, limit = PAGE_SIZE) },
+            fetchMore = { offset -> Catalog.apps(q, offset, PAGE_SIZE) },
             save = { cache.saveApps(q, it) },
             markLoaded = { appsLoadedFor = q },
         )
@@ -344,8 +346,8 @@ private fun App() {
             cached = cache.bundles(q, pkg),
             previousReady = bundlesState is Loadable.Ready,
             setState = { bundlesState = it },
-            fetch = { Catalog.search(q, pkg) },
-            fetchMore = { offset -> Catalog.search(q, pkg, offset) },
+            fetch = { Catalog.search(q, pkg, limit = PAGE_SIZE) },
+            fetchMore = { offset -> Catalog.search(q, pkg, offset, PAGE_SIZE) },
             save = { cache.saveBundles(q, pkg, it) },
             markLoaded = { bundlesLoadedFor = key },
         )
@@ -612,7 +614,6 @@ private fun App() {
         detailJob.value?.cancel()
         appJob.value?.cancel()
         appBundleJob.value?.cancel()
-        refreshingTab = false
         refreshingDetail = false
         refreshingApp = false
         refreshingAppBundle = false

@@ -11,6 +11,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+/** Page size for every paginated call: fetch and fetchMore must agree. */
+const val PAGE_SIZE = 40
+
 data class Bundle(
     val id: String,
     val source: String,
@@ -95,7 +98,7 @@ object Catalog {
         query: String,
         packageName: String? = null,
         offset: Int = 0,
-        limit: Int = 40,
+        limit: Int = PAGE_SIZE,
     ): CatalogPage<Bundle> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
         val pkg = packageName?.takeIf { it.isNotBlank() }
@@ -132,7 +135,7 @@ object Catalog {
         )
     }
 
-    suspend fun apps(query: String, offset: Int = 0, limit: Int = 40): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
+    suspend fun apps(query: String, offset: Int = 0, limit: Int = PAGE_SIZE): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
         val root = get("/apps?q=$q&channel=latest&limit=$limit&sort=patch_count&order=desc&offset=$offset")
         val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
