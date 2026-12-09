@@ -723,7 +723,18 @@ private fun App() {
             snackbarHost = { SnackbarHost(snackbar) },
         ) { inner ->
             Column(Modifier.fillMaxSize().padding(inner)) {
-                if (showSearch) {
+                AnimatedVisibility(
+                    visible = showSearch,
+                    enter = expandVertically(
+                        animationSpec = motion.defaultSpatialSpec(),
+                        expandFrom = Alignment.Top,
+                    ) + fadeIn(motion.defaultEffectsSpec()),
+                    exit = shrinkVertically(
+                        animationSpec = motion.fastSpatialSpec(),
+                        shrinkTowards = Alignment.Top,
+                    ) + fadeOut(motion.fastEffectsSpec()),
+                    label = "search",
+                ) {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
@@ -1981,17 +1992,25 @@ private fun PageHeader(
                             )
                         }
                     } else {
-                        Text(
-                            title,
-                            style = if (onBack == null) {
-                                MaterialTheme.typography.headlineMedium
-                            } else {
-                                MaterialTheme.typography.titleLarge
-                            },
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        // Opening an app replaces the title; fade instead of
+                        // swapping the glyphs in one frame.
+                        Crossfade(
+                            targetState = title,
+                            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                            label = "title",
+                        ) { text ->
+                            Text(
+                                text,
+                                style = if (onBack == null) {
+                                    MaterialTheme.typography.headlineMedium
+                                } else {
+                                    MaterialTheme.typography.titleLarge
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     if (subtitle.isNotBlank()) {
                         Text(
@@ -2241,6 +2260,8 @@ private fun AppIcon(
         shape = RoundedCornerShape(corner),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
+        // The downloaded icon lands with a small spring instead of a fade, so
+        // it reads as the same object arriving, not a new row appearing.
         Crossfade(
             targetState = bitmap,
             animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
