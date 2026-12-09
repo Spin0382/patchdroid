@@ -57,15 +57,15 @@ object IconStore {
         }
     }
 
-    private suspend fun load(context: Context, url: String): ImageBitmap? = withContext(Dispatchers.IO) {
-        val dir = File(context.cacheDir, "icons").apply { mkdirs() }
-        val file = File(dir, name(url))
-        if (!file.exists() && !download(url, file)) return@withContext null
-        withPermitDecode(file).also { prune(dir) }
-    }
-
-    private suspend fun withPermitDecode(file: File): ImageBitmap? = gate.withPermit {
-        withContext(Dispatchers.IO) { decode(file) }
+    // The permit covers the download too: a fast scroll composes many rows at
+    // once and must not open a connection per row.
+    private suspend fun load(context: Context, url: String): ImageBitmap? = gate.withPermit {
+        withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "icons").apply { mkdirs() }
+            val file = File(dir, name(url))
+            if (!file.exists() && !download(url, file)) return@withContext null
+            decode(file).also { prune(dir) }
+        }
     }
 
     private fun download(url: String, file: File): Boolean {

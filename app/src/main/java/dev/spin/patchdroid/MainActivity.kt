@@ -261,8 +261,12 @@ private fun App() {
                     save(page)
                     val seen = page.items.toMutableSet()
                     var merged = page.items
+                    var total = page.total
                     var offset = page.items.size
-                    while (offset < page.total) {
+                    // Pages are appended in memory; the disk write happens once
+                    // below so a long stream does not rewrite the whole list
+                    // once per page.
+                    while (offset < total) {
                         // A late failure keeps the first page on screen instead
                         // of replacing it with an error.
                         val next = try {
@@ -277,9 +281,11 @@ private fun App() {
                         if (fresh.isEmpty()) break
                         merged = merged + fresh
                         offset += next.items.size
-                        val built = CatalogPage(merged, next.total)
-                        setState(Loadable.Ready(built))
-                        save(built)
+                        total = next.total
+                        setState(Loadable.Ready(CatalogPage(merged, total)))
+                    }
+                    if (isActive && generation == searchGeneration && merged !== page.items) {
+                        save(CatalogPage(merged, total))
                     }
                 }
             } catch (e: CancellationException) {
