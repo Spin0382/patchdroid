@@ -91,12 +91,17 @@ object Catalog {
         generation ?: get("/health").getString("generation").also { generation = it }
     }
 
-    suspend fun search(query: String, packageName: String? = null): CatalogPage<Bundle> = withContext(Dispatchers.IO) {
+    suspend fun search(
+        query: String,
+        packageName: String? = null,
+        offset: Int = 0,
+        limit: Int = 40,
+    ): CatalogPage<Bundle> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
         val pkg = packageName?.takeIf { it.isNotBlank() }
             ?.let { "&package=" + URLEncoder.encode(it, "UTF-8") }
             .orEmpty()
-        val root = get("/bundles?q=$q$pkg&limit=100&sort=created_at&order=desc")
+        val root = get("/bundles?q=$q$pkg&limit=$limit&offset=$offset&sort=created_at&order=desc")
         val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
         val items = (0 until arr.length()).map { i -> parseBundle(arr.getJSONObject(i)) }
         CatalogPage(items, root.optInt("total", items.size))
@@ -127,9 +132,9 @@ object Catalog {
         )
     }
 
-    suspend fun apps(query: String, offset: Int = 0): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
+    suspend fun apps(query: String, offset: Int = 0, limit: Int = 40): CatalogPage<CatalogApp> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
-        val root = get("/apps?q=$q&channel=latest&limit=100&sort=patch_count&order=desc&offset=$offset")
+        val root = get("/apps?q=$q&channel=latest&limit=$limit&sort=patch_count&order=desc&offset=$offset")
         val arr = root.optJSONArray("data") ?: return@withContext CatalogPage(emptyList(), 0)
         val items = (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
