@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -30,6 +31,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.using
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -1959,6 +1961,12 @@ private fun PageHeader(
     showRefresh: Boolean = true,
     brand: Boolean = false,
 ) {
+    // Read once here: transitionSpec is not a composable scope.
+    val subtitleFade = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val subtitleResize = SizeTransform(
+        clip = false,
+        sizeAnimationSpec = { _, _ -> MaterialTheme.motionScheme.fastSpatialSpec() },
+    )
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
             modifier = Modifier
@@ -2030,10 +2038,14 @@ private fun PageHeader(
                         }
                     }
                     // The subtitle counts a list and empties on detail screens.
-                    // Fade it with the row so the header does not jump taller.
-                    Crossfade(
+                    // AnimatedContent also eases the row's height, so the header
+                    // does not jump when the count disappears.
+                    AnimatedContent(
                         targetState = subtitle,
-                        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                        transitionSpec = {
+                            fadeIn(subtitleFade) togetherWith
+                                fadeOut(subtitleFade) using subtitleResize
+                        },
                         label = "subtitle",
                     ) { text ->
                         if (text.isNotBlank()) {
