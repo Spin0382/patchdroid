@@ -2029,14 +2029,27 @@ private fun PageHeader(
                             )
                         }
                     }
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    // The subtitle counts a list and empties on detail screens.
+                    // Fade it with the row so the header does not jump taller.
+                    AnimatedContent(
+                        targetState = subtitle,
+                        transitionSpec = {
+                            fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()) togetherWith
+                                fadeOut(MaterialTheme.motionScheme.fastEffectsSpec())
+                        },
+                        label = "subtitle",
+                    ) { text ->
+                        if (text.isNotBlank()) {
+                            Text(
+                                text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Spacer(Modifier.height(0.dp))
+                        }
                     }
                 }
                 if (showRefresh) {
