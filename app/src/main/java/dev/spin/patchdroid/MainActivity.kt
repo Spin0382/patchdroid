@@ -13,7 +13,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -66,7 +71,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -2081,20 +2085,28 @@ private fun HeaderAppIdentity(
 
 @Composable
 private fun RefreshAction(refreshing: Boolean, onRefresh: () -> Unit) {
-    Crossfade(
-        targetState = refreshing,
-        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-        label = "refresh",
-    ) { busy ->
-        if (busy) {
-            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
-        } else {
-            IconButton(onClick = onRefresh) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
-            }
-        }
+    // The refresh glyph keeps turning while a refresh is in flight instead of
+    // being swapped for a spinner, so the control reads as one object working.
+    val spin = rememberInfiniteTransition(label = "refresh-spin")
+    val angle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 900
+                0f at 0
+                360f at 900
+            },
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "refresh-angle",
+    )
+    IconButton(onClick = onRefresh, enabled = !refreshing) {
+        Icon(
+            Icons.Filled.Refresh,
+            contentDescription = "Refresh catalog",
+            modifier = Modifier.rotate(if (refreshing) angle else 0f),
+        )
     }
 }
 
