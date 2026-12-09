@@ -14,11 +14,13 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -1041,12 +1043,25 @@ private fun BundleFilterRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!packageLabel.isNullOrBlank()) {
+        // The app filter chip slides in from the end of the row as the chip
+        // grows, instead of snapping the rest of the row sideways.
+        AnimatedVisibility(
+            visible = !packageLabel.isNullOrBlank(),
+            enter = expandHorizontally(
+                animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                expandFrom = Alignment.End,
+            ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+            exit = shrinkHorizontally(
+                animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                shrinkTowards = Alignment.End,
+            ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+            label = "package-filter",
+        ) {
             FilterChip(
                 selected = true,
                 onClick = onClearPackage,
                 label = {
-                    Text(packageLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(packageLabel.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
                 trailingIcon = {
                     Icon(
