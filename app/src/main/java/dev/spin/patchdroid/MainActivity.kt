@@ -1737,6 +1737,9 @@ private fun ExpandSheet(
     modifier: Modifier = Modifier,
 ) {
     val rows = if (state is Loadable.Ready) state.page.items else emptyList()
+    // Opening a bundle is a quick peek, so only the first screen is drawn at
+    // once. The extra rows stay one tap away instead of being silently cut.
+    var showAll by remember(bundle.id) { mutableStateOf(false) }
     AnimatedVisibility(
         visible = expanded,
         enter = expandVertically(
@@ -1760,15 +1763,31 @@ private fun ExpandSheet(
             )
             // A bundle can list thousands of patches; drawing only the first
             // screen keeps the open instant and stops the layout from blowing
-            // up. Opening the bundle is a peek, not a full browser.
-            val capped = rows.take(PATCH_PREVIEW)
-            capped.forEachIndexed { i, patch ->
+            // up. The rest is never lost: one tap reveals every row.
+            val visibleRows = if (showAll) rows else rows.take(PATCH_PREVIEW)
+            visibleRows.forEachIndexed { i, patch ->
                 PatchRow(
                     patch = patch,
                     showApp = pkg.isBlank(),
-                    shape = if (i == capped.lastIndex) bottomShape else RectangleShape,
+                    shape = if (i == visibleRows.lastIndex && (showAll || rows.size <= PATCH_PREVIEW)) {
+                        bottomShape
+                    } else {
+                        RectangleShape
+                    },
                     onClick = { onOpenPatch(patch) },
                 )
+            }
+            val hidden = rows.size - visibleRows.size
+            if (hidden > 0) {
+                TextButton(
+                    onClick = { showAll = true },
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                ) {
+                    Text(
+                        "Show all " + formatCount(rows.size) + " patches",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
             }
         }
     }
