@@ -175,6 +175,9 @@ private data class EmptyPanel(
 
 private data class PatchView(val patch: Patch, val bundle: Bundle?)
 
+/** The list a search replaced, plus the row that was at the top. */
+private data class Restore<T>(val page: CatalogPage<T>, val index: Int, val offset: Int)
+
 /** What fills the content area; carries its own data so an exit animation
  *  never reads a screen that was already cleared. */
 private sealed interface Screen {
@@ -210,6 +213,14 @@ private fun App() {
 
     var appsState by remember { mutableStateOf<Loadable<CatalogApp>>(Loadable.Loading) }
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
+    // A search replaces the list with its results, so the plain list has to be
+    // kept aside to come back to. Without it, clearing the query would land on
+    // whatever the search returned. The offset is the row the user had at the
+    // top, restored exactly on the way back.
+    var appsRestore by remember { mutableStateOf<Restore<CatalogApp>?>(null) }
+    var bundlesRestore by remember { mutableStateOf<Restore<Bundle>?>(null) }
+    val appsListState = rememberLazyListState()
+    val bundlesListState = rememberLazyListState()
     var appsLoadedFor by remember { mutableStateOf<String?>(null) }
     var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
     // One page at a time, appended when the list nears its end. The first
@@ -307,6 +318,18 @@ private fun App() {
         val q = appliedQuery
         if (!force && appsLoadedFor == q && appsState is Loadable.Ready) return
         appsLoadingMore = false
+        // Tuck the plain list away before a search replaces it. Clearing the
+        // query then restores it whole, without a request.
+        if (q.isNotBlank()) {
+            val ready = appsState as? Loadable.Ready
+            if (ready != null && appsLoadedFor == "") {
+                appsRestore = Restore(
+                    page = ready.page,
+                    index = appsListState.firstVisibleItemIndex,
+                    offset = appsListState.firstVisibleItemScrollOffset,
+                )
+            }
+        }
         loadTab(
             force = force,
             refreshStale = refreshStale,
@@ -358,6 +381,17 @@ private fun App() {
         val key = q + "|" + (pkg ?: "")
         if (!force && bundlesLoadedFor == key && bundlesState is Loadable.Ready) return
         bundlesLoadingMore = false
+        // Same as apps: keep the unfiltered bundle list for the way back.
+        if (q.isNotBlank()) {
+            val ready = bundlesState as? Loadable.Ready
+            if (ready != null && bundlesLoadedFor == "|") {
+                bundlesRestore = Restore(
+                    page = ready.page,
+                    index = bundlesListState.firstVisibleItemIndex,
+                    offset = bundlesListState.firstVisibleItemScrollOffset,
+                )
+            }
+        }
         loadTab(
             force = force,
             refreshStale = refreshStale,
@@ -616,10 +650,53 @@ private fun App() {
     }
 
     fun clearQuery() {
+        // Only a search has something to come back to; a bare clear just
+        // reloads the tab as before.
+        val fromSearch = appliedQuery.isNotBlank()
         query = ""
         appliedQuery = ""
         if (tab == Tab.Bundles) open = null
         focusManager.clearFocus()
+        // Coming back from a search is a restore, not a load: the rows the
+        // user left are put back untouched so the screen never flickers and
+        // the next scroll does not start from the top.
+        if (!fromSearch) {
+            loadCurrentTab(tab, refreshStale = false)
+            return
+        }
+        if (tab == Tab.Apps) {
+            val saved = appsRestore
+            if (saved != null) {
+                appsRestore = null
+                // A search still in flight would land on top of the restored
+                // rows; drop it before putting them back.
+                searchJob.value?.cancel()
+                searchGeneration += 1
+                refreshingTab = false
+                appsState = Loadable.Ready(saved.page)
+                appsLoadedFor = ""
+                appsLoadingMore = false
+                scope.launch {
+                    appsListState.scrollToItem(saved.index, saved.offset)
+                }
+                return
+            }
+        } else {
+            val saved = bundlesRestore
+            if (saved != null) {
+                bundlesRestore = null
+                searchJob.value?.cancel()
+                searchGeneration += 1
+                refreshingTab = false
+                bundlesState = Loadable.Ready(saved.page)
+                bundlesLoadedFor = ""
+                bundlesLoadingMore = false
+                scope.launch {
+                    bundlesListState.scrollToItem(saved.index, saved.offset)
+                }
+                return
+            }
+        }
         loadCurrentTab(tab, refreshStale = false)
     }
 
@@ -750,7 +827,6 @@ private fun App() {
         // Specs are read here, not in transitionSpec: that lambda is not a
         // composable scope and cannot touch MaterialTheme.
         val motion = MaterialTheme.motionScheme
-        val tabFade = motion.fastEffectsSpec<Float>()
         val screenFade = motion.defaultEffectsSpec<Float>()
         val screenSlide = motion.defaultSpatialSpec<IntOffset>()
 
@@ -794,46 +870,51 @@ private fun App() {
                     ) + fadeOut(motion.fastEffectsSpec()),
                     label = "search",
                 ) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        placeholder = { Text(searchHint(tab)) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = {
-                            AnimatedVisibility(
-                                visible = query.isNotEmpty(),
-                                enter = scaleIn(
-                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                                ) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
-                                exit = scaleOut(
-                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                                ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
-                            ) {
-                                IconButton(onClick = { clearQuery() }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                    // AnimatedVisibility stacks its children on top of each
+                    // other; the field and the chips need a Column to sit in
+                    // separate rows.
+                    Column(Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                            placeholder = { Text(searchHint(tab)) },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                AnimatedVisibility(
+                                    visible = query.isNotEmpty(),
+                                    enter = scaleIn(
+                                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                    ) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+                                    exit = scaleOut(
+                                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                    ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+                                ) {
+                                    IconButton(onClick = { clearQuery() }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                    }
                                 }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(28.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                search(tab)
-                                focusManager.clearFocus()
                             },
-                        ),
-                    )
-                    if (tab == Tab.Bundles) {
-                        BundleFilterRow(
-                            packageLabel = packageLabel,
-                            formats = formats,
-                            onClearPackage = { clearPackageFilter() },
-                            onToggleFormat = { format ->
-                                formats = if (format in formats) formats - format else formats + format
-                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(28.dp),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    search(tab)
+                                    focusManager.clearFocus()
+                                },
+                            ),
                         )
+                        if (tab == Tab.Bundles) {
+                            BundleFilterRow(
+                                packageLabel = packageLabel,
+                                formats = formats,
+                                onClearPackage = { clearPackageFilter() },
+                                onToggleFormat = { format ->
+                                    formats = if (format in formats) formats - format else formats + format
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -841,9 +922,20 @@ private fun App() {
                     targetState = screen,
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     transitionSpec = {
-                        val tabSwitch = initialState is Screen.Feed && targetState is Screen.Feed
-                        if (tabSwitch) {
-                            fadeIn(tabFade) togetherWith fadeOut(tabFade)
+                        val fromTab = (initialState as? Screen.Feed)?.tab
+                        val toTab = (targetState as? Screen.Feed)?.tab
+                        if (fromTab != null && toTab != null) {
+                            // Tabs sit side by side, so the content slides the
+                            // way the eye expects and drifts back when you
+                            // return. Springs carry it in and out; a plain
+                            // fade reads as a snap.
+                            val right = toTab.ordinal > fromTab.ordinal
+                            (slideInHorizontally(screenSlide) { width ->
+                                if (right) width / 10 else -width / 10
+                            } + fadeIn(screenFade)) togetherWith
+                                (slideOutHorizontally(screenSlide) { width ->
+                                    if (right) -width / 10 else width / 10
+                                } + fadeOut(screenFade))
                         } else {
                             val forward = targetState.depth() > initialState.depth()
                             (slideInHorizontally(screenSlide) { width ->
@@ -895,6 +987,7 @@ private fun App() {
                                 onClearQuery = { clearQuery() },
                                 onOpenApp = { openApp(it) },
                                 onLoadMore = { loadMoreApps() },
+                                listState = appsListState,
                             )
                             Tab.Bundles -> {
                                 if (wide) {
@@ -960,6 +1053,7 @@ private fun App() {
                                         onOpenPatch = { patch ->
                                             patchView = PatchView(patch, open)
                                         },
+                                        listState = bundlesListState,
                                     )
                                 }
                             }
@@ -1155,6 +1249,7 @@ private fun AppsPane(
     onClearQuery: () -> Unit,
     onOpenApp: (CatalogApp) -> Unit,
     onLoadMore: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = true)
@@ -1181,6 +1276,7 @@ private fun AppsPane(
                         onOpen = onOpenApp,
                         onLoadMore = onLoadMore,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
+                        listState = listState,
                     )
                 }
             }
@@ -1210,6 +1306,7 @@ private fun BundlePane(
     onRetryPatches: () -> Unit = onRetry,
     onOpenPatch: (Patch) -> Unit = {},
     onLoadMore: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
@@ -1267,6 +1364,7 @@ private fun BundlePane(
                     onLoadMore = onLoadMore,
                     total = state.page.total,
                     modifier = modifier,
+                    listState = listState,
                 )
             } else {
                 BundleList(
@@ -1553,8 +1651,8 @@ private fun AppList(
     onOpen: (CatalogApp) -> Unit,
     onLoadMore: () -> Unit,
     modifier: Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
-    val listState = rememberLazyListState()
     // The next page is requested two screens early, so the rows are already
     // there when the finger reaches them.
     LazyEffect(listState) { onLoadMore() }
@@ -1629,6 +1727,7 @@ private fun BundleAccordionList(
     onLoadMore: () -> Unit = {},
     total: Int = 0,
     modifier: Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val topShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     val bottomShape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
@@ -1640,7 +1739,6 @@ private fun BundleAccordionList(
         hoveredShape = topShape,
         draggedShape = topShape,
     )
-    val listState = rememberLazyListState()
     LazyEffect(listState) { onLoadMore() }
     LazyColumn(
         state = listState,
@@ -1845,7 +1943,7 @@ private fun LoadingMoreRow() {
 @Composable
 private fun LazyEffect(
     state: LazyListState,
-    threshold: Int = 8,
+    threshold: Int = 20,
     onEnd: () -> Unit,
 ) {
     val reached by remember(state) {

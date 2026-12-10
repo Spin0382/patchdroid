@@ -11,8 +11,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-/** Page size for every paginated call: fetch and fetchMore must agree. */
-const val PAGE_SIZE = 40
+/**
+ * Page size for every paginated call: fetch and fetchMore must agree. Larger
+ * pages mean fewer round trips for the same rows; the list only composes what
+ * is visible, so a big page costs a little JSON, not a little speed.
+ */
+const val PAGE_SIZE = 100
 
 data class Bundle(
     val id: String,
@@ -85,7 +89,9 @@ object Catalog {
             } finally {
                 conn.disconnect()
             }
-            delay(700L * (attempt + 1))
+            // Short: a stalled retry is what made the list feel slow. Two
+            // quick tries still ride out a transient 503.
+            delay(250L * (attempt + 1))
         }
         throw last ?: IOException("HTTP 503")
     }
