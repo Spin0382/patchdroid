@@ -139,6 +139,13 @@ private val FORMATS = listOf("ReVanced", "Morphe", "Reseam")
 private val PageMaxWidth = 880.dp
 private val DetailBreakpoint = 720.dp
 private val SegmentGap = 2.dp
+
+/**
+ * How many patch rows an opened bundle shows inline. The accordion is a peek,
+ * not a browser: a bundle with 2337 patches would otherwise lay out a wall of
+ * rows and stall the open animation.
+ */
+private const val PATCH_PREVIEW = 60
 private const val UPDATE_FAILED = "Couldn’t update. Showing saved data."
 private const val SEARCH_DEBOUNCE_MS = 350L
 
@@ -202,6 +209,10 @@ private fun App() {
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
     var appsLoadedFor by remember { mutableStateOf<String?>(null) }
     var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
+    // One page at a time, appended when the list nears its end. The first
+    // page alone paints the screen; thousands of rows never arrive at once.
+    var appsLoadingMore by remember { mutableStateOf(false) }
+    var bundlesLoadingMore by remember { mutableStateOf(false) }
 
     var appDetail by remember { mutableStateOf<CatalogApp?>(null) }
     var appDetailState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
@@ -231,7 +242,6 @@ private fun App() {
         previousReady: Boolean,
         setState: (Loadable<T>) -> Unit,
         fetch: suspend () -> CatalogPage<T>,
-        fetchMore: suspend (offset: Int) -> CatalogPage<T>,
         save: (CatalogPage<T>) -> Unit,
         markLoaded: () -> Unit,
     ) {
@@ -239,9 +249,9 @@ private fun App() {
             if (cached != null) {
                 setState(Loadable.Ready(cached.page))
                 markLoaded()
-                // Already on screen and still fresh: nothing to fetch. The
-                // refresh button is the only way past this.
-                if (!refreshStale || previousReady || cache.isFresh(cached.savedAt)) return
+                // Fresh cache: paint it and stop. Stale: paint it, then refetch
+                // page 1 below so a long list can grow past the cached page.
+                if (cache.isFresh(cached.savedAt)) return
             } else {
                 setState(Loadable.Loading)
             }
@@ -262,38 +272,11 @@ private fun App() {
             try {
                 val page = fetch()
                 if (isActive && generation == searchGeneration) {
-                    // First page on screen before the rest arrives.
+                    // First page on screen; the rest arrives only if the user
+                    // scrolls to it. This is what keeps the open instant.
                     setState(Loadable.Ready(page))
                     markLoaded()
                     save(page)
-                    val seen = page.items.toMutableSet()
-                    var merged = page.items
-                    var total = page.total
-                    var offset = page.items.size
-                    // Pages are appended in memory; the disk write happens once
-                    // below so a long stream does not rewrite the whole list
-                    // once per page.
-                    while (offset < total) {
-                        // A late failure keeps the first page on screen instead
-                        // of replacing it with an error.
-                        val next = try {
-                            fetchMore(offset)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            break
-                        }
-                        if (!isActive || generation != searchGeneration) break
-                        val fresh = next.items.filter { seen.add(it) }
-                        if (fresh.isEmpty()) break
-                        merged = merged + fresh
-                        offset += next.items.size
-                        total = next.total
-                        setState(Loadable.Ready(CatalogPage(merged, total)))
-                    }
-                    if (isActive && generation == searchGeneration && merged !== page.items) {
-                        save(CatalogPage(merged, total))
-                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -320,6 +303,7 @@ private fun App() {
     fun loadApps(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
         val q = appliedQuery
         if (!force && appsLoadedFor == q && appsState is Loadable.Ready) return
+        appsLoadingMore = false
         loadTab(
             force = force,
             refreshStale = refreshStale,
@@ -328,10 +312,41 @@ private fun App() {
             previousReady = appsState is Loadable.Ready,
             setState = { appsState = it },
             fetch = { Catalog.apps(q, limit = PAGE_SIZE) },
-            fetchMore = { offset -> Catalog.apps(q, offset, PAGE_SIZE) },
             save = { cache.saveApps(q, it) },
             markLoaded = { appsLoadedFor = q },
         )
+    }
+
+    /**
+     * Appends the next page when the list nears its end. The generation is
+     * re-checked after the await so a tab switch or a new query cannot graft
+     * old results onto the new list.
+     */
+    fun loadMoreApps() {
+        val page = (appsState as? Loadable.Ready)?.page ?: return
+        if (appsLoadingMore || page.items.size >= page.total) return
+        val generation = searchGeneration
+        val loadedFor = appsLoadedFor
+        appsLoadingMore = true
+        scope.launch {
+            try {
+                val next = Catalog.apps(appliedQuery, page.items.size, PAGE_SIZE)
+                if (!isActive || generation != searchGeneration || loadedFor != appsLoadedFor) return@launch
+                val current = (appsState as? Loadable.Ready)?.page ?: return@launch
+                val seen = current.items.toHashSet()
+                val fresh = next.items.filter { seen.add(it) }
+                if (fresh.isEmpty()) return@launch
+                val merged = CatalogPage(current.items + fresh, next.total)
+                appsState = Loadable.Ready(merged)
+                cache.saveApps(appliedQuery, merged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Scrolling again retries; the rows already on screen stay.
+            } finally {
+                if (isActive) appsLoadingMore = false
+            }
+        }
     }
 
     fun loadBundles(force: Boolean = false, refreshStale: Boolean = false, notify: Boolean = false) {
@@ -339,6 +354,7 @@ private fun App() {
         val pkg = packageFilter
         val key = q + "|" + (pkg ?: "")
         if (!force && bundlesLoadedFor == key && bundlesState is Loadable.Ready) return
+        bundlesLoadingMore = false
         loadTab(
             force = force,
             refreshStale = refreshStale,
@@ -347,10 +363,36 @@ private fun App() {
             previousReady = bundlesState is Loadable.Ready,
             setState = { bundlesState = it },
             fetch = { Catalog.search(q, pkg, limit = PAGE_SIZE) },
-            fetchMore = { offset -> Catalog.search(q, pkg, offset, PAGE_SIZE) },
             save = { cache.saveBundles(q, pkg, it) },
             markLoaded = { bundlesLoadedFor = key },
         )
+    }
+
+    fun loadMoreBundles() {
+        val page = (bundlesState as? Loadable.Ready)?.page ?: return
+        if (bundlesLoadingMore || page.items.size >= page.total) return
+        val generation = searchGeneration
+        val loadedFor = bundlesLoadedFor
+        bundlesLoadingMore = true
+        scope.launch {
+            try {
+                val next = Catalog.search(appliedQuery, packageFilter, page.items.size, PAGE_SIZE)
+                if (!isActive || generation != searchGeneration || loadedFor != bundlesLoadedFor) return@launch
+                val current = (bundlesState as? Loadable.Ready)?.page ?: return@launch
+                val seen = current.items.toHashSet()
+                val fresh = next.items.filter { seen.add(it) }
+                if (fresh.isEmpty()) return@launch
+                val merged = CatalogPage(current.items + fresh, next.total)
+                bundlesState = Loadable.Ready(merged)
+                cache.saveBundles(appliedQuery, packageFilter, merged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Same as apps: keep the rows and retry on the next scroll.
+            } finally {
+                if (isActive) bundlesLoadingMore = false
+            }
+        }
     }
 
     fun loadCurrentTab(
@@ -849,6 +891,7 @@ private fun App() {
                                 onRetry = { loadApps(force = true) },
                                 onClearQuery = { clearQuery() },
                                 onOpenApp = { openApp(it) },
+                                onLoadMore = { loadMoreApps() },
                             )
                             Tab.Bundles -> {
                                 if (wide) {
@@ -899,6 +942,7 @@ private fun App() {
                                         patches = detailState,
                                         refreshingPatches = refreshingDetail,
                                         pkg = detailPackage.orEmpty(),
+                                        onLoadMore = { loadMoreBundles() },
                                         onRetryPatches = {
                                             open?.let {
                                                 loadBundlePatches(
@@ -1107,6 +1151,7 @@ private fun AppsPane(
     onRetry: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenApp: (CatalogApp) -> Unit,
+    onLoadMore: () -> Unit = {},
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = true)
@@ -1131,6 +1176,7 @@ private fun AppsPane(
                     AppList(
                         apps = apps,
                         onOpen = onOpenApp,
+                        onLoadMore = onLoadMore,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
                     )
                 }
@@ -1160,6 +1206,7 @@ private fun BundlePane(
     pkg: String = "",
     onRetryPatches: () -> Unit = onRetry,
     onOpenPatch: (Patch) -> Unit = {},
+    onLoadMore: () -> Unit = {},
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
@@ -1214,6 +1261,8 @@ private fun BundlePane(
                     onToggle = onOpen,
                     onRetry = onRetryPatches,
                     onOpenPatch = onOpenPatch,
+                    onLoadMore = onLoadMore,
+                    total = state.page.total,
                     modifier = modifier,
                 )
             } else {
@@ -1499,9 +1548,17 @@ private fun BundleHeader(
 private fun AppList(
     apps: List<CatalogApp>,
     onOpen: (CatalogApp) -> Unit,
+    onLoadMore: () -> Unit,
     modifier: Modifier,
 ) {
+    val listState = rememberLazyListState()
+    // The next page is requested two screens early, so the rows are already
+    // there when the finger reaches them.
+    LazyEffect(listState, apps.size) { lastVisible ->
+        if (lastVisible >= apps.size - 8) onLoadMore()
+    }
     LazyColumn(
+        state = listState,
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
@@ -1568,6 +1625,8 @@ private fun BundleAccordionList(
     onToggle: (Bundle) -> Unit,
     onRetry: () -> Unit,
     onOpenPatch: (Patch) -> Unit,
+    onLoadMore: () -> Unit = {},
+    total: Int = 0,
     modifier: Modifier,
 ) {
     val topShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
@@ -1580,15 +1639,18 @@ private fun BundleAccordionList(
         hoveredShape = topShape,
         draggedShape = topShape,
     )
+    val listState = rememberLazyListState()
+    LazyEffect(listState, bundles.size) { onLoadMore() }
     LazyColumn(
+        state = listState,
         modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         bundles.forEachIndexed { index, bundle ->
             val expanded = expandedId == bundle.id
-            // The header and the expanded content are separate items so the
-            // patch rows below stay virtualized; a bundle with hundreds of
-            // patches must not compose them all at once.
+            // Header and content are separate items so the patch rows stay
+            // virtualized; a bundle with 2337 patches must not compose them all
+            // when it opens.
             item(key = "bundle:${bundle.id}") {
                 Column(itemSpring()) {
                     val chevron by animateFloatAsState(
@@ -1631,38 +1693,127 @@ private fun BundleAccordionList(
                     }
                 }
             }
-            if (expanded) {
-                val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
-                item(key = "bundle:${bundle.id}:summary") {
-                    Column(itemSpring()) {
-                        BundleExpansion(
-                            bundle = bundle,
-                            state = state,
-                            refreshing = refreshing,
-                            pkg = pkg,
-                            onRetry = onRetry,
-                            bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
-                        )
-                    }
-                }
-                itemsIndexed(
-                    rows,
-                    key = { i, _ -> "bundle:${bundle.id}:patch:$i" },
-                ) { i, patch ->
-                    Column(itemSpring()) {
-                        PatchRow(
-                            patch = patch,
-                            showApp = pkg.isBlank(),
-                            shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
-                            onClick = { onOpenPatch(patch) },
-                        )
-                    }
-                }
+            // The block is keyed by the bundle and stays in the list while it
+            // collapses, so shrinkVertically can play. Sheet content is capped
+            // to one screen so opening a 2337-patch bundle does not lay out a
+            // 200,000 dp row.
+            item(key = "bundle:${bundle.id}:sheet") {
+                ExpandSheet(
+                    expanded = expanded,
+                    bundle = bundle,
+                    state = state,
+                    refreshing = refreshing,
+                    pkg = pkg,
+                    onRetry = onRetry,
+                    onOpenPatch = onOpenPatch,
+                    bottomShape = bottomShape,
+                    modifier = itemSpring(),
+                )
             }
             item(key = "bundle:${bundle.id}:gap") {
                 Spacer(Modifier.height(SegmentGap))
             }
         }
+        if (bundles.size < total) {
+            item(key = "bundles:more") {
+                LoadingMoreRow()
+            }
+        }
+    }
+}
+
+/** One bundle's open content: summary, patch rows, and the close animation. */
+@Composable
+private fun ExpandSheet(
+    expanded: Boolean,
+    bundle: Bundle,
+    state: Loadable<Patch>,
+    refreshing: Boolean,
+    pkg: String,
+    onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
+    bottomShape: Shape,
+    modifier: Modifier = Modifier,
+) {
+    val rows = if (state is Loadable.Ready) state.page.items else emptyList()
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(
+            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+            expandFrom = Alignment.Top,
+        ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+        exit = shrinkVertically(
+            animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+            shrinkTowards = Alignment.Top,
+        ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+        label = "bundle-sheet",
+    ) {
+        Column(modifier.fillMaxWidth()) {
+            BundleExpansion(
+                bundle = bundle,
+                state = state,
+                refreshing = refreshing,
+                pkg = pkg,
+                onRetry = onRetry,
+                bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+            )
+            // A bundle can list thousands of patches; drawing only the first
+            // screen keeps the open instant and stops the layout from blowing
+            // up. Opening the bundle is a peek, not a full browser.
+            val capped = rows.take(PATCH_PREVIEW)
+            capped.forEachIndexed { i, patch ->
+                PatchRow(
+                    patch = patch,
+                    showApp = pkg.isBlank(),
+                    shape = if (i == capped.lastIndex) bottomShape else RectangleShape,
+                    onClick = { onOpenPatch(patch) },
+                )
+            }
+        }
+    }
+}
+
+/** A quiet row that says more is coming, without a spinner per page. */
+@Composable
+private fun LoadingMoreRow() {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LinearProgressIndicator(Modifier.width(72.dp).height(2.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(
+            "Loading more…",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * Calls [onEnd] when the last visible row reaches within [threshold] of the
+ * list end. Snapshots are read once per settled frame, so a long scroll costs
+ * nothing until the user stops near the bottom.
+ */
+@Composable
+private fun LazyEffect(
+    state: LazyListState,
+    count: Int,
+    threshold: Int = 8,
+    onEnd: (lastVisible: Int) -> Unit,
+) {
+    val reached by remember(state, count) {
+        derivedStateOf {
+            val info = state.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            count - last <= threshold
+        }
+    }
+    LaunchedEffect(reached) {
+        if (reached) onEnd(state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: count)
     }
 }
 
