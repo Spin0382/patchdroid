@@ -1761,32 +1761,54 @@ private fun ExpandSheet(
                 onRetry = onRetry,
                 bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
             )
+            val capped = rows.take(PATCH_PREVIEW)
             // A bundle can list thousands of patches; drawing only the first
             // screen keeps the open instant and stops the layout from blowing
             // up. The rest is never lost: one tap reveals every row.
-            val visibleRows = if (showAll) rows else rows.take(PATCH_PREVIEW)
-            visibleRows.forEachIndexed { i, patch ->
-                PatchRow(
-                    patch = patch,
-                    showApp = pkg.isBlank(),
-                    shape = if (i == visibleRows.lastIndex && (showAll || rows.size <= PATCH_PREVIEW)) {
-                        bottomShape
-                    } else {
-                        RectangleShape
-                    },
-                    onClick = { onOpenPatch(patch) },
-                )
-            }
-            val hidden = rows.size - visibleRows.size
-            if (hidden > 0) {
-                TextButton(
-                    onClick = { showAll = true },
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                ) {
-                    Text(
-                        "Show all " + formatCount(rows.size) + " patches",
-                        style = MaterialTheme.typography.labelLarge,
+            if (showAll && rows.size > PATCH_PREVIEW) {
+                // Full mode swaps the plain column for a nested lazy list. The
+                // rows keep their own scroll, so thousands of patches stay
+                // virtualized and the sheet never grows past one screen.
+                LazyColumn(Modifier.fillMaxWidth().height(420.dp)) {
+                    itemsIndexed(rows) { index, patch ->
+                        Column(Modifier.animateItem(
+                            fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+                            placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                            fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                        )) {
+                            PatchRow(
+                                patch = patch,
+                                showApp = pkg.isBlank(),
+                                shape = if (index == rows.lastIndex) bottomShape else RectangleShape,
+                                onClick = { onOpenPatch(patch) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                capped.forEachIndexed { i, patch ->
+                    PatchRow(
+                        patch = patch,
+                        showApp = pkg.isBlank(),
+                        shape = if (i == capped.lastIndex && rows.size <= PATCH_PREVIEW) {
+                            bottomShape
+                        } else {
+                            RectangleShape
+                        },
+                        onClick = { onOpenPatch(patch) },
                     )
+                }
+                val hidden = rows.size - capped.size
+                if (hidden > 0) {
+                    TextButton(
+                        onClick = { showAll = true },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        Text(
+                            "Show all " + formatCount(rows.size) + " patches",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
         }
