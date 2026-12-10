@@ -73,6 +73,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -104,6 +105,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -677,6 +679,11 @@ private fun App() {
                 appsLoadedFor = ""
                 appsLoadingMore = false
                 scope.launch {
+                    // Jumping right away lands on the search list, which is
+                    // still the one being measured; the target row does not
+                    // exist yet and the scroll clamps to its end. One frame
+                    // later the restored rows are there.
+                    withFrameNanos { }
                     appsListState.scrollToItem(saved.index, saved.offset)
                 }
                 return
@@ -692,6 +699,8 @@ private fun App() {
                 bundlesLoadedFor = ""
                 bundlesLoadingMore = false
                 scope.launch {
+                    // Same as apps: let the restored rows be measured first.
+                    withFrameNanos { }
                     bundlesListState.scrollToItem(saved.index, saved.offset)
                 }
                 return
@@ -1277,6 +1286,7 @@ private fun AppsPane(
                         onLoadMore = onLoadMore,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
                         listState = listState,
+                        total = state.page.total,
                     )
                 }
             }
@@ -1652,6 +1662,7 @@ private fun AppList(
     onLoadMore: () -> Unit,
     modifier: Modifier,
     listState: LazyListState = rememberLazyListState(),
+    total: Int = apps.size,
 ) {
     // The next page is requested two screens early, so the rows are already
     // there when the finger reaches them.
@@ -1709,6 +1720,11 @@ private fun AppList(
                     )
                 }
                 Spacer(Modifier.height(SegmentGap))
+            }
+        }
+        if (apps.size < total) {
+            item(key = "apps:more") {
+                LoadingMoreRow(label = false)
             }
         }
     }
@@ -1913,9 +1929,12 @@ private fun ExpandSheet(
     }
 }
 
-/** A quiet row that says more is coming, without a spinner per page. */
+/**
+ * A quiet row that says more is coming. Bundles show the bar plus a label;
+ * apps only the spinner, which is enough and stays out of the way.
+ */
 @Composable
-private fun LoadingMoreRow() {
+private fun LoadingMoreRow(label: Boolean = true) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -1923,13 +1942,17 @@ private fun LoadingMoreRow() {
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LinearProgressIndicator(Modifier.width(72.dp).height(2.dp))
-        Spacer(Modifier.width(12.dp))
-        Text(
-            "Loading more…",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (label) {
+            LinearProgressIndicator(Modifier.width(72.dp).height(2.dp))
+            Spacer(Modifier.width(12.dp))
+            Text(
+                "Loading more…",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        }
     }
 }
 
