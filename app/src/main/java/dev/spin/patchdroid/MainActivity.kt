@@ -1557,9 +1557,7 @@ private fun AppList(
     val listState = rememberLazyListState()
     // The next page is requested two screens early, so the rows are already
     // there when the finger reaches them.
-    LazyEffect(listState, apps.size) { lastVisible ->
-        if (lastVisible >= apps.size - 8) onLoadMore()
-    }
+    LazyEffect(listState) { onLoadMore() }
     LazyColumn(
         state = listState,
         modifier = modifier,
@@ -1643,7 +1641,7 @@ private fun BundleAccordionList(
         draggedShape = topShape,
     )
     val listState = rememberLazyListState()
-    LazyEffect(listState, bundles.size) { onLoadMore() }
+    LazyEffect(listState) { onLoadMore() }
     LazyColumn(
         state = listState,
         modifier = modifier,
@@ -1798,25 +1796,28 @@ private fun LoadingMoreRow() {
 
 /**
  * Calls [onEnd] when the last visible row reaches within [threshold] of the
- * list end. Snapshots are read once per settled frame, so a long scroll costs
- * nothing until the user stops near the bottom.
+ * list end. It reads [LazyListState.layoutInfo.totalItemsCount] so it stays
+ * correct for lists that interleave extra items (the accordion adds a sheet
+ * and a gap per bundle). The predicate only flips when the user actually
+ * nears the bottom, so a long scroll costs nothing until then.
  */
 @Composable
 private fun LazyEffect(
     state: LazyListState,
-    count: Int,
     threshold: Int = 8,
-    onEnd: (lastVisible: Int) -> Unit,
+    onEnd: () -> Unit,
 ) {
-    val reached by remember(state, count) {
+    val reached by remember(state) {
         derivedStateOf {
             val info = state.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf false
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            count - last <= threshold
+            last >= 0 && total - last <= threshold
         }
     }
     LaunchedEffect(reached) {
-        if (reached) onEnd(state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: count)
+        if (reached) onEnd()
     }
 }
 
