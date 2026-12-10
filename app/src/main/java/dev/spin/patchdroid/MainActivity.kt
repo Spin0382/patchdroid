@@ -1562,7 +1562,7 @@ private fun AppList(
     }
     LazyColumn(
         state = listState,
-        modifier,
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         itemsIndexed(apps, key = { _, app -> app.pkg }) { index, app ->
@@ -1646,7 +1646,7 @@ private fun BundleAccordionList(
     LazyEffect(listState, bundles.size) { onLoadMore() }
     LazyColumn(
         state = listState,
-        modifier,
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         bundles.forEachIndexed { index, bundle ->
