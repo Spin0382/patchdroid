@@ -11,8 +11,8 @@ android {
         applicationId = "dev.spin.patchdroid"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.2.9"
+        versionCode = 12
+        versionName = "0.3.0"
         // The UI is English only; this drops every other translated string.
         resourceConfigurations += listOf("en")
     }
@@ -59,4 +59,6 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
+
+    testImplementation(libs.junit)
 }

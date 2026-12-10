@@ -154,6 +154,26 @@ private const val PATCH_PREVIEW = 60
 private const val UPDATE_FAILED = "Couldn’t update. Showing saved data."
 private const val SEARCH_DEBOUNCE_MS = 350L
 
+/** Stop appending bundle pages here: 3,000 rows is more than anyone scrolls. */
+private const val MAX_BUNDLE_ITEMS = 3_000
+
+/**
+ * Appends [next] to [current], dropping rows already present (matched by
+ * [key], never by the whole object: the registry rewrites timestamps between
+ * pages, and a duplicate key crashes the lazy list). Returns null when the page
+ * brought nothing new, so the caller keeps the list it has.
+ */
+internal fun <T> mergePage(
+    current: CatalogPage<T>,
+    next: CatalogPage<T>,
+    key: (T) -> Any,
+): CatalogPage<T>? {
+    val seen = current.items.mapTo(HashSet()) { key(it) }
+    val fresh = next.items.filter { seen.add(key(it)) }
+    if (fresh.isEmpty()) return null
+    return CatalogPage(current.items + fresh, next.total)
+}
+
 private enum class Tab(val label: String, val icon: ImageVector) {
     Apps("Apps", Icons.Filled.Home),
     Bundles("Bundles", Icons.AutoMirrored.Filled.List),
@@ -361,12 +381,8 @@ private fun App() {
                 val next = Catalog.apps(appliedQuery, page.items.size, PAGE_SIZE)
                 if (!isActive || generation != searchGeneration || loadedFor != appsLoadedFor) return@launch
                 val current = (appsState as? Loadable.Ready)?.page ?: return@launch
-                val seen = current.items.toHashSet()
-                val fresh = next.items.filter { seen.add(it) }
-                if (fresh.isEmpty()) return@launch
-                val merged = CatalogPage(current.items + fresh, next.total)
+                val merged = mergePage(current, next) { it.pkg } ?: return@launch
                 appsState = Loadable.Ready(merged)
-                cache.saveApps(appliedQuery, merged)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -409,7 +425,9 @@ private fun App() {
 
     fun loadMoreBundles() {
         val page = (bundlesState as? Loadable.Ready)?.page ?: return
-        if (bundlesLoadingMore || page.items.size >= page.total) return
+        // The bundle feed is the long one (22k rows). Stop at the cap instead
+        // of holding every page in memory and re-sorting them each frame.
+        if (bundlesLoadingMore || page.items.size >= page.total || page.items.size >= MAX_BUNDLE_ITEMS) return
         val generation = searchGeneration
         val loadedFor = bundlesLoadedFor
         bundlesLoadingMore = true
@@ -418,12 +436,8 @@ private fun App() {
                 val next = Catalog.search(appliedQuery, packageFilter, page.items.size, PAGE_SIZE)
                 if (!isActive || generation != searchGeneration || loadedFor != bundlesLoadedFor) return@launch
                 val current = (bundlesState as? Loadable.Ready)?.page ?: return@launch
-                val seen = current.items.toHashSet()
-                val fresh = next.items.filter { seen.add(it) }
-                if (fresh.isEmpty()) return@launch
-                val merged = CatalogPage(current.items + fresh, next.total)
+                val merged = mergePage(current, next) { it.id } ?: return@launch
                 bundlesState = Loadable.Ready(merged)
-                cache.saveBundles(appliedQuery, packageFilter, merged)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -709,11 +723,10 @@ private fun App() {
         loadCurrentTab(tab, refreshStale = false)
     }
 
-    fun search(current: Tab) {
-        appliedQuery = query
-        if (current == Tab.Bundles) open = null
+    fun search() {
+        // The debounce effect owns appliedQuery and the load. Doing it here too
+        // would fire a second request for the same query.
         focusManager.clearFocus()
-        loadCurrentTab(current, refreshStale = true)
     }
 
     fun selectTab(next: Tab) {
@@ -737,6 +750,9 @@ private fun App() {
         packageLabel = null
         formats = emptySet()
         open = null
+        // A snapshot from the other tab must not come back as this one's list.
+        appsRestore = null
+        bundlesRestore = null
         appDetail = null
         appBundle = null
         patchView = null
@@ -792,9 +808,12 @@ private fun App() {
     }
 
     val bundlePage = (bundlesState as? Loadable.Ready)?.page
-    val latestBundleItems = latestBundles(bundlePage?.items.orEmpty())
-    val visibleBundles = latestBundleItems
-        .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
+    // Only recompute the newest-per-source map and the format filter when the
+    // page changes; this used to run on every frame while scrolling.
+    val visibleBundles = remember(bundlePage, formats) {
+        latestBundles(bundlePage?.items.orEmpty())
+            .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
+    }
 
     val screen: Screen = when {
         patchView != null -> Screen.PatchDetail(patchView!!.patch, patchView!!.bundle)
@@ -908,10 +927,7 @@ private fun App() {
                             shape = RoundedCornerShape(28.dp),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(
-                                onSearch = {
-                                    search(tab)
-                                    focusManager.clearFocus()
-                                },
+                                onSearch = { search() },
                             ),
                         )
                         if (tab == Tab.Bundles) {
@@ -1920,12 +1936,16 @@ private fun ExpandSheet(
                 }
                 val hidden = rows.size - capped.size
                 if (hidden > 0) {
+                    // The registry says how many a bundle holds. The fetched
+                    // rows can be fewer (the patch call pages), so never claim
+                    // fewer than the real count.
+                    val total = maxOf(bundle.patches, rows.size)
                     TextButton(
                         onClick = { showAll = true },
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     ) {
                         Text(
-                            "Show all " + formatCount(rows.size) + " patches",
+                            "Show all " + formatCount(total) + " patches",
                             style = MaterialTheme.typography.labelLarge,
                         )
                     }
@@ -1984,7 +2004,9 @@ private fun LazyEffect(
             last >= 0 && total - last <= threshold
         }
     }
-    LaunchedEffect(reached) {
+    // Keyed on the item count too: if a page fails, `reached` never flips back
+    // to false, so without this the bottom would never retry.
+    LaunchedEffect(reached, state.layoutInfo.totalItemsCount) {
         if (reached) onEnd()
     }
 }
@@ -2424,7 +2446,9 @@ private fun RefreshAction(refreshing: Boolean, onRefresh: () -> Unit) {
     // being swapped for a spinner, so the control reads as one object working.
     // The transition only exists while busy: an idle app must not keep a clock
     // running for an invisible animation.
-    IconButton(onClick = onRefresh, enabled = !refreshing) {
+    // Stays enabled: a disabled IconButton draws the glyph dimmed, which reads
+    // as broken exactly when it is supposed to look busy. Taps are ignored.
+    IconButton(onClick = { if (!refreshing) onRefresh() }) {
         if (refreshing) {
             val spin = rememberInfiniteTransition(label = "refresh-spin")
             val angle by spin.animateFloat(

@@ -18,6 +18,9 @@ import java.net.URLEncoder
  */
 const val PAGE_SIZE = 100
 
+/** Hard stop for a single bundle: 40 pages, 4,000 patches. */
+private const val MAX_PATCH_PAGES = 40
+
 data class Bundle(
     val id: String,
     val source: String,
@@ -159,22 +162,43 @@ object Catalog {
     }
 
     suspend fun patches(bundleId: String, packageName: String? = null): List<Patch> = withContext(Dispatchers.IO) {
-        val gen = generation()
         val pkg = packageName?.takeIf { it.isNotBlank() }
             ?.let { "&package=" + URLEncoder.encode(it, "UTF-8") }
             .orEmpty()
         val out = mutableListOf<Patch>()
         var cursor: String? = null
-        repeat(8) {
-            val page = cursor?.let { "&page_cursor=$it" } ?: ""
-            val root = get("/catalog/patches?bundle_id=$bundleId&generation=$gen&limit=100&compact=true$pkg$page")
-            val rows = root.optJSONArray("rows") ?: return@withContext out
-            if (rows.length() == 0) return@withContext out
+        // Page until the registry stops handing out a cursor. The old fixed
+        // eight pages silently cut a 2,337-patch bundle at 800 rows.
+        var pages = 0
+        while (pages < MAX_PATCH_PAGES) {
+            pages += 1
+            val page = cursor?.let { "&page_cursor=" + URLEncoder.encode(it, "UTF-8") } ?: ""
+            val root = patchesPage(bundleId, pkg, page)
+            val rows = root.optJSONArray("rows") ?: break
+            if (rows.length() == 0) break
             out += parsePatches(rows)
             cursor = if (root.isNull("next_cursor")) null else root.optString("next_cursor")
-            if (cursor == null) return@withContext out
+            if (cursor == null) break
         }
         out
+    }
+
+    /**
+     * One patch page. A 503 almost always means the generation token rotated,
+     * so drop it once, ask /health for the new one and try exactly once more.
+     * Without this a rotation left every bundle failing until the app restarted.
+     */
+    private suspend fun patchesPage(bundleId: String, pkg: String, cursor: String): JSONObject {
+        val path = { gen: String ->
+            "/catalog/patches?bundle_id=$bundleId&generation=$gen&limit=100&compact=true$pkg$cursor"
+        }
+        return try {
+            get(path(generation()))
+        } catch (e: IOException) {
+            if (!e.message.orEmpty().startsWith("HTTP 5")) throw e
+            generation = null
+            get(path(generation()))
+        }
     }
 
     private fun parsePatches(rows: JSONArray): List<Patch> = (0 until rows.length()).map { i ->
