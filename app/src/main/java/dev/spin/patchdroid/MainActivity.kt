@@ -997,6 +997,7 @@ private fun App() {
                                 onOpenApp = { openApp(it) },
                                 onLoadMore = { loadMoreApps() },
                                 listState = appsListState,
+                                loadingMore = appsLoadingMore,
                             )
                             Tab.Bundles -> {
                                 if (wide) {
@@ -1048,6 +1049,7 @@ private fun App() {
                                         refreshingPatches = refreshingDetail,
                                         pkg = detailPackage.orEmpty(),
                                         onLoadMore = { loadMoreBundles() },
+                                        loadingMore = bundlesLoadingMore,
                                         onRetryPatches = {
                                             open?.let {
                                                 loadBundlePatches(
@@ -1259,6 +1261,7 @@ private fun AppsPane(
     onOpenApp: (CatalogApp) -> Unit,
     onLoadMore: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
+    loadingMore: Boolean = false,
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = true)
@@ -1286,7 +1289,7 @@ private fun AppsPane(
                         onLoadMore = onLoadMore,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
                         listState = listState,
-                        total = state.page.total,
+                        loadingMore = loadingMore,
                     )
                 }
             }
@@ -1317,6 +1320,7 @@ private fun BundlePane(
     onOpenPatch: (Patch) -> Unit = {},
     onLoadMore: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
+    loadingMore: Boolean = false,
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
@@ -1372,7 +1376,7 @@ private fun BundlePane(
                     onRetry = onRetryPatches,
                     onOpenPatch = onOpenPatch,
                     onLoadMore = onLoadMore,
-                    total = state.page.total,
+                    loadingMore = loadingMore,
                     modifier = modifier,
                     listState = listState,
                 )
@@ -1662,7 +1666,7 @@ private fun AppList(
     onLoadMore: () -> Unit,
     modifier: Modifier,
     listState: LazyListState = rememberLazyListState(),
-    total: Int = apps.size,
+    loadingMore: Boolean = false,
 ) {
     // The next page is requested two screens early, so the rows are already
     // there when the finger reaches them.
@@ -1722,7 +1726,9 @@ private fun AppList(
                 Spacer(Modifier.height(SegmentGap))
             }
         }
-        if (apps.size < total) {
+        // Only while a page is in flight: a spinner that never stops reads as
+        // broken, not as progress.
+        if (loadingMore) {
             item(key = "apps:more") {
                 LoadingMoreRow(label = false)
             }
@@ -1741,7 +1747,7 @@ private fun BundleAccordionList(
     onRetry: () -> Unit,
     onOpenPatch: (Patch) -> Unit,
     onLoadMore: () -> Unit = {},
-    total: Int = 0,
+    loadingMore: Boolean = false,
     modifier: Modifier,
     listState: LazyListState = rememberLazyListState(),
 ) {
@@ -1829,7 +1835,7 @@ private fun BundleAccordionList(
                 Spacer(Modifier.height(SegmentGap))
             }
         }
-        if (bundles.size < total) {
+        if (loadingMore) {
             item(key = "bundles:more") {
                 LoadingMoreRow()
             }
