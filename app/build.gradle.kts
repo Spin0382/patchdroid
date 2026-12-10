@@ -11,8 +11,8 @@ android {
         applicationId = "dev.spin.patchdroid"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.2.5"
+        versionCode = 8
+        versionName = "0.2.6"
         // The UI is English only; this drops every other translated string.
         resourceConfigurations += listOf("en")
     }
