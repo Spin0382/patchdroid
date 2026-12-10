@@ -4,11 +4,8 @@ package dev.spin.patchdroid
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle as AndroidBundle
-import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -16,12 +13,19 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -46,8 +50,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,20 +98,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -119,14 +126,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.NumberFormat
 
 class MainActivity : ComponentActivity() {
@@ -141,8 +144,35 @@ private val FORMATS = listOf("ReVanced", "Morphe", "Reseam")
 private val PageMaxWidth = 880.dp
 private val DetailBreakpoint = 720.dp
 private val SegmentGap = 2.dp
+
+/**
+ * How many patch rows an opened bundle shows inline. The accordion is a peek,
+ * not a browser: a bundle with 2337 patches would otherwise lay out a wall of
+ * rows and stall the open animation.
+ */
+private const val PATCH_PREVIEW = 60
 private const val UPDATE_FAILED = "Couldn’t update. Showing saved data."
-private val AppIconCache = object : LruCache<String, ImageBitmap>(256) {}
+private const val SEARCH_DEBOUNCE_MS = 350L
+
+/** Stop appending bundle pages here: 3,000 rows is more than anyone scrolls. */
+private const val MAX_BUNDLE_ITEMS = 3_000
+
+/**
+ * Appends [next] to [current], dropping rows already present (matched by
+ * [key], never by the whole object: the registry rewrites timestamps between
+ * pages, and a duplicate key crashes the lazy list). Returns null when the page
+ * brought nothing new, so the caller keeps the list it has.
+ */
+internal fun <T> mergePage(
+    current: CatalogPage<T>,
+    next: CatalogPage<T>,
+    key: (T) -> Any,
+): CatalogPage<T>? {
+    val seen = current.items.mapTo(HashSet()) { key(it) }
+    val fresh = next.items.filter { seen.add(key(it)) }
+    if (fresh.isEmpty()) return null
+    return CatalogPage(current.items + fresh, next.total)
+}
 
 private enum class Tab(val label: String, val icon: ImageVector) {
     Apps("Apps", Icons.Filled.Home),
@@ -166,6 +196,9 @@ private data class EmptyPanel(
 )
 
 private data class PatchView(val patch: Patch, val bundle: Bundle?)
+
+/** The list a search replaced, plus the row that was at the top. */
+private data class Restore<T>(val page: CatalogPage<T>, val index: Int, val offset: Int)
 
 /** What fills the content area; carries its own data so an exit animation
  *  never reads a screen that was already cleared. */
@@ -202,13 +235,20 @@ private fun App() {
 
     var appsState by remember { mutableStateOf<Loadable<CatalogApp>>(Loadable.Loading) }
     var bundlesState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
+    // A search replaces the list with its results, so the plain list has to be
+    // kept aside to come back to. Without it, clearing the query would land on
+    // whatever the search returned. The offset is the row the user had at the
+    // top, restored exactly on the way back.
+    var appsRestore by remember { mutableStateOf<Restore<CatalogApp>?>(null) }
+    var bundlesRestore by remember { mutableStateOf<Restore<Bundle>?>(null) }
+    val appsListState = rememberLazyListState()
+    val bundlesListState = rememberLazyListState()
     var appsLoadedFor by remember { mutableStateOf<String?>(null) }
     var bundlesLoadedFor by remember { mutableStateOf<String?>(null) }
-
-    var appsOffset by remember { mutableStateOf(0) }
-    var appsHasMore by remember { mutableStateOf(false) }
+    // One page at a time, appended when the list nears its end. The first
+    // page alone paints the screen; thousands of rows never arrive at once.
     var appsLoadingMore by remember { mutableStateOf(false) }
-    var appsMoreFailed by remember { mutableStateOf(false) }
+    var bundlesLoadingMore by remember { mutableStateOf(false) }
 
     var appDetail by remember { mutableStateOf<CatalogApp?>(null) }
     var appDetailState by remember { mutableStateOf<Loadable<Bundle>>(Loadable.Loading) }
@@ -245,9 +285,9 @@ private fun App() {
             if (cached != null) {
                 setState(Loadable.Ready(cached.page))
                 markLoaded()
-                // Already on screen and still fresh: nothing to fetch. The
-                // refresh button is the only way past this.
-                if (!refreshStale || previousReady || cache.isFresh(cached.savedAt)) return
+                // Fresh cache: paint it and stop. Stale: paint it, then refetch
+                // page 1 below so a long list can grow past the cached page.
+                if (cache.isFresh(cached.savedAt)) return
             } else {
                 setState(Loadable.Loading)
             }
@@ -268,6 +308,8 @@ private fun App() {
             try {
                 val page = fetch()
                 if (isActive && generation == searchGeneration) {
+                    // First page on screen; the rest arrives only if the user
+                    // scrolls to it. This is what keeps the open instant.
                     setState(Loadable.Ready(page))
                     markLoaded()
                     save(page)
@@ -287,7 +329,9 @@ private fun App() {
                     }
                 }
             } finally {
-                if (isActive) refreshingTab = false
+                // Only the loader that owns the flag clears it: a cancelled or
+                // superseded job must not turn off a newer load's indicator.
+                if (generation == searchGeneration) refreshingTab = false
             }
         }
     }
@@ -296,55 +340,53 @@ private fun App() {
         val q = appliedQuery
         if (!force && appsLoadedFor == q && appsState is Loadable.Ready) return
         appsLoadingMore = false
-        appsMoreFailed = false
-        val cached = cache.apps(q)
-        if (cached != null) {
-            appsOffset = cached.page.items.size
-            appsHasMore = appsOffset < cached.page.total
+        // Tuck the plain list away before a search replaces it. Clearing the
+        // query then restores it whole, without a request.
+        if (q.isNotBlank()) {
+            val ready = appsState as? Loadable.Ready
+            if (ready != null && appsLoadedFor == "") {
+                appsRestore = Restore(
+                    page = ready.page,
+                    index = appsListState.firstVisibleItemIndex,
+                    offset = appsListState.firstVisibleItemScrollOffset,
+                )
+            }
         }
         loadTab(
             force = force,
             refreshStale = refreshStale,
             notify = notify,
-            cached = cached,
+            cached = cache.apps(q),
             previousReady = appsState is Loadable.Ready,
             setState = { appsState = it },
-            fetch = {
-                Catalog.apps(q).also { page ->
-                    appsOffset = page.items.size
-                    appsHasMore = appsOffset < page.total
-                }
-            },
+            fetch = { Catalog.apps(q, limit = PAGE_SIZE) },
             save = { cache.saveApps(q, it) },
             markLoaded = { appsLoadedFor = q },
         )
     }
 
+    /**
+     * Appends the next page when the list nears its end. The generation is
+     * re-checked after the await so a tab switch or a new query cannot graft
+     * old results onto the new list.
+     */
     fun loadMoreApps() {
-        if (appsLoadingMore || appsMoreFailed || !appsHasMore) return
-        val state = appsState as? Loadable.Ready ?: return
-        if (appsOffset >= state.page.total) {
-            appsHasMore = false
-            return
-        }
-        val q = appliedQuery
-        val offset = appsOffset
+        val page = (appsState as? Loadable.Ready)?.page ?: return
+        if (appsLoadingMore || page.items.size >= page.total) return
+        val generation = searchGeneration
+        val loadedFor = appsLoadedFor
         appsLoadingMore = true
         scope.launch {
             try {
-                val page = Catalog.apps(q, offset)
-                if (isActive && q == appliedQuery) {
-                    val current = (appsState as? Loadable.Ready)?.page?.items.orEmpty()
-                    val seen = current.mapTo(HashSet()) { it.pkg }
-                    val merged = current + page.items.filter { seen.add(it.pkg) }
-                    appsState = Loadable.Ready(CatalogPage(merged, page.total))
-                    appsOffset = offset + page.items.size
-                    appsHasMore = page.items.isNotEmpty() && appsOffset < page.total
-                }
+                val next = Catalog.apps(appliedQuery, page.items.size, PAGE_SIZE)
+                if (!isActive || generation != searchGeneration || loadedFor != appsLoadedFor) return@launch
+                val current = (appsState as? Loadable.Ready)?.page ?: return@launch
+                val merged = mergePage(current, next) { it.pkg } ?: return@launch
+                appsState = Loadable.Ready(merged)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (isActive && q == appliedQuery) appsMoreFailed = true
+                // Scrolling again retries; the rows already on screen stay.
             } finally {
                 if (isActive) appsLoadingMore = false
             }
@@ -356,6 +398,18 @@ private fun App() {
         val pkg = packageFilter
         val key = q + "|" + (pkg ?: "")
         if (!force && bundlesLoadedFor == key && bundlesState is Loadable.Ready) return
+        bundlesLoadingMore = false
+        // Same as apps: keep the unfiltered bundle list for the way back.
+        if (q.isNotBlank()) {
+            val ready = bundlesState as? Loadable.Ready
+            if (ready != null && bundlesLoadedFor == "|") {
+                bundlesRestore = Restore(
+                    page = ready.page,
+                    index = bundlesListState.firstVisibleItemIndex,
+                    offset = bundlesListState.firstVisibleItemScrollOffset,
+                )
+            }
+        }
         loadTab(
             force = force,
             refreshStale = refreshStale,
@@ -363,10 +417,35 @@ private fun App() {
             cached = cache.bundles(q, pkg),
             previousReady = bundlesState is Loadable.Ready,
             setState = { bundlesState = it },
-            fetch = { Catalog.search(q, pkg) },
+            fetch = { Catalog.search(q, pkg, limit = PAGE_SIZE) },
             save = { cache.saveBundles(q, pkg, it) },
             markLoaded = { bundlesLoadedFor = key },
         )
+    }
+
+    fun loadMoreBundles() {
+        val page = (bundlesState as? Loadable.Ready)?.page ?: return
+        // The bundle feed is the long one (22k rows). Stop at the cap instead
+        // of holding every page in memory and re-sorting them each frame.
+        if (bundlesLoadingMore || page.items.size >= page.total || page.items.size >= MAX_BUNDLE_ITEMS) return
+        val generation = searchGeneration
+        val loadedFor = bundlesLoadedFor
+        bundlesLoadingMore = true
+        scope.launch {
+            try {
+                val next = Catalog.search(appliedQuery, packageFilter, page.items.size, PAGE_SIZE)
+                if (!isActive || generation != searchGeneration || loadedFor != bundlesLoadedFor) return@launch
+                val current = (bundlesState as? Loadable.Ready)?.page ?: return@launch
+                val merged = mergePage(current, next) { it.id } ?: return@launch
+                bundlesState = Loadable.Ready(merged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Same as apps: keep the rows and retry on the next scroll.
+            } finally {
+                if (isActive) bundlesLoadingMore = false
+            }
+        }
     }
 
     fun loadCurrentTab(
@@ -587,18 +666,67 @@ private fun App() {
     }
 
     fun clearQuery() {
+        // Only a search has something to come back to; a bare clear just
+        // reloads the tab as before.
+        val fromSearch = appliedQuery.isNotBlank()
         query = ""
         appliedQuery = ""
         if (tab == Tab.Bundles) open = null
         focusManager.clearFocus()
+        // Coming back from a search is a restore, not a load: the rows the
+        // user left are put back untouched so the screen never flickers and
+        // the next scroll does not start from the top.
+        if (!fromSearch) {
+            loadCurrentTab(tab, refreshStale = false)
+            return
+        }
+        if (tab == Tab.Apps) {
+            val saved = appsRestore
+            if (saved != null) {
+                appsRestore = null
+                // A search still in flight would land on top of the restored
+                // rows; drop it before putting them back.
+                searchJob.value?.cancel()
+                searchGeneration += 1
+                refreshingTab = false
+                appsState = Loadable.Ready(saved.page)
+                appsLoadedFor = ""
+                appsLoadingMore = false
+                scope.launch {
+                    // Jumping right away lands on the search list, which is
+                    // still the one being measured; the target row does not
+                    // exist yet and the scroll clamps to its end. One frame
+                    // later the restored rows are there.
+                    withFrameNanos { }
+                    appsListState.scrollToItem(saved.index, saved.offset)
+                }
+                return
+            }
+        } else {
+            val saved = bundlesRestore
+            if (saved != null) {
+                bundlesRestore = null
+                searchJob.value?.cancel()
+                searchGeneration += 1
+                refreshingTab = false
+                bundlesState = Loadable.Ready(saved.page)
+                bundlesLoadedFor = ""
+                bundlesLoadingMore = false
+                scope.launch {
+                    // Same as apps: let the restored rows be measured first.
+                    withFrameNanos { }
+                    bundlesListState.scrollToItem(saved.index, saved.offset)
+                }
+                return
+            }
+        }
         loadCurrentTab(tab, refreshStale = false)
     }
 
-    fun search(current: Tab) {
-        appliedQuery = query
-        if (current == Tab.Bundles) open = null
+    fun search() {
+        // The debounce effect owns appliedQuery and the load. Doing it here too
+        // would fire a second request for the same query.
         focusManager.clearFocus()
-        loadCurrentTab(current, refreshStale = true)
     }
 
     fun selectTab(next: Tab) {
@@ -622,6 +750,9 @@ private fun App() {
         packageLabel = null
         formats = emptySet()
         open = null
+        // A snapshot from the other tab must not come back as this one's list.
+        appsRestore = null
+        bundlesRestore = null
         appDetail = null
         appBundle = null
         patchView = null
@@ -630,7 +761,6 @@ private fun App() {
         detailJob.value?.cancel()
         appJob.value?.cancel()
         appBundleJob.value?.cancel()
-        refreshingTab = false
         refreshingDetail = false
         refreshingApp = false
         refreshingAppBundle = false
@@ -666,10 +796,24 @@ private fun App() {
 
     LaunchedEffect(Unit) { loadCurrentTab(tab, refreshStale = true) }
 
+    // Typing filters as it settles: no request per keystroke, no spinner per
+    // letter, and the previous list stays on screen while the query changes.
+    LaunchedEffect(query, tab) {
+        if (query == appliedQuery) return@LaunchedEffect
+        delay(SEARCH_DEBOUNCE_MS)
+        if (query == appliedQuery) return@LaunchedEffect
+        appliedQuery = query
+        if (tab == Tab.Bundles) open = null
+        loadCurrentTab(tab, refreshStale = true)
+    }
+
     val bundlePage = (bundlesState as? Loadable.Ready)?.page
-    val latestBundleItems = latestBundles(bundlePage?.items.orEmpty())
-    val visibleBundles = latestBundleItems
-        .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
+    // Only recompute the newest-per-source map and the format filter when the
+    // page changes; this used to run on every frame while scrolling.
+    val visibleBundles = remember(bundlePage, formats) {
+        latestBundles(bundlePage?.items.orEmpty())
+            .filter { bundle -> formats.isEmpty() || formats.any { bundle.format.startsWith(it) } }
+    }
 
     val screen: Screen = when {
         patchView != null -> Screen.PatchDetail(patchView!!.patch, patchView!!.bundle)
@@ -708,6 +852,11 @@ private fun App() {
             null
         }
         val showSearch = !showingPatch && !showingApp
+        // Specs are read here, not in transitionSpec: that lambda is not a
+        // composable scope and cannot touch MaterialTheme.
+        val motion = MaterialTheme.motionScheme
+        val screenFade = motion.defaultEffectsSpec<Float>()
+        val screenSlide = motion.defaultSpatialSpec<IntOffset>()
 
         Scaffold(
             topBar = {
@@ -737,47 +886,60 @@ private fun App() {
             snackbarHost = { SnackbarHost(snackbar) },
         ) { inner ->
             Column(Modifier.fillMaxSize().padding(inner)) {
-                if (showSearch) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        placeholder = { Text(searchHint(tab)) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = {
-                            AnimatedVisibility(
-                                visible = query.isNotEmpty(),
-                                enter = scaleIn(
-                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                                ) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
-                                exit = scaleOut(
-                                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                                ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
-                            ) {
-                                IconButton(onClick = { clearQuery() }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                AnimatedVisibility(
+                    visible = showSearch,
+                    enter = expandVertically(
+                        animationSpec = motion.defaultSpatialSpec(),
+                        expandFrom = Alignment.Top,
+                    ) + fadeIn(motion.defaultEffectsSpec()),
+                    exit = shrinkVertically(
+                        animationSpec = motion.fastSpatialSpec(),
+                        shrinkTowards = Alignment.Top,
+                    ) + fadeOut(motion.fastEffectsSpec()),
+                    label = "search",
+                ) {
+                    // AnimatedVisibility stacks its children on top of each
+                    // other; the field and the chips need a Column to sit in
+                    // separate rows.
+                    Column(Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                            placeholder = { Text(searchHint(tab)) },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                AnimatedVisibility(
+                                    visible = query.isNotEmpty(),
+                                    enter = scaleIn(
+                                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                    ) + fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
+                                    exit = scaleOut(
+                                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                                    ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+                                ) {
+                                    IconButton(onClick = { clearQuery() }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                    }
                                 }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(28.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                search(tab)
-                                focusManager.clearFocus()
                             },
-                        ),
-                    )
-                    if (tab == Tab.Bundles) {
-                        BundleFilterRow(
-                            packageLabel = packageLabel,
-                            formats = formats,
-                            onClearPackage = { clearPackageFilter() },
-                            onToggleFormat = { format ->
-                                formats = if (format in formats) formats - format else formats + format
-                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(28.dp),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { search() },
+                            ),
                         )
+                        if (tab == Tab.Bundles) {
+                            BundleFilterRow(
+                                packageLabel = packageLabel,
+                                formats = formats,
+                                onClearPackage = { clearPackageFilter() },
+                                onToggleFormat = { format ->
+                                    formats = if (format in formats) formats - format else formats + format
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -785,21 +947,28 @@ private fun App() {
                     targetState = screen,
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     transitionSpec = {
-                        val motion = MaterialTheme.motionScheme
-                        val fade = motion.defaultEffectsSpec<Float>()
-                        val spatial = motion.defaultSpatialSpec<IntOffset>()
-                        val tabSwitch = initialState is Screen.Feed && targetState is Screen.Feed
-                        if (tabSwitch) {
-                            fadeIn(motion.fastEffectsSpec<Float>()) togetherWith
-                                fadeOut(motion.fastEffectsSpec<Float>())
+                        val fromTab = (initialState as? Screen.Feed)?.tab
+                        val toTab = (targetState as? Screen.Feed)?.tab
+                        if (fromTab != null && toTab != null) {
+                            // Tabs sit side by side, so the content slides the
+                            // way the eye expects and drifts back when you
+                            // return. Springs carry it in and out; a plain
+                            // fade reads as a snap.
+                            val right = toTab.ordinal > fromTab.ordinal
+                            (slideInHorizontally(screenSlide) { width ->
+                                if (right) width / 10 else -width / 10
+                            } + fadeIn(screenFade)) togetherWith
+                                (slideOutHorizontally(screenSlide) { width ->
+                                    if (right) -width / 10 else width / 10
+                                } + fadeOut(screenFade))
                         } else {
                             val forward = targetState.depth() > initialState.depth()
-                            (slideInHorizontally(spatial) { width ->
+                            (slideInHorizontally(screenSlide) { width ->
                                 if (forward) width / 6 else -width / 6
-                            } + fadeIn(fade)) togetherWith
-                                (slideOutHorizontally(spatial) { width ->
+                            } + fadeIn(screenFade)) togetherWith
+                                (slideOutHorizontally(screenSlide) { width ->
                                     if (forward) -width / 6 else width / 6
-                                } + fadeOut(fade))
+                                } + fadeOut(screenFade))
                         }
                     },
                     label = "screen",
@@ -839,16 +1008,12 @@ private fun App() {
                             Tab.Apps -> AppsPane(
                                 state = appsState,
                                 query = appliedQuery,
-                                hasMore = appsHasMore,
-                                loadingMore = appsLoadingMore,
-                                moreFailed = appsMoreFailed,
-                                onLoadMore = {
-                                    appsMoreFailed = false
-                                    loadMoreApps()
-                                },
                                 onRetry = { loadApps(force = true) },
                                 onClearQuery = { clearQuery() },
                                 onOpenApp = { openApp(it) },
+                                onLoadMore = { loadMoreApps() },
+                                listState = appsListState,
+                                loadingMore = appsLoadingMore,
                             )
                             Tab.Bundles -> {
                                 if (wide) {
@@ -899,6 +1064,8 @@ private fun App() {
                                         patches = detailState,
                                         refreshingPatches = refreshingDetail,
                                         pkg = detailPackage.orEmpty(),
+                                        onLoadMore = { loadMoreBundles() },
+                                        loadingMore = bundlesLoadingMore,
                                         onRetryPatches = {
                                             open?.let {
                                                 loadBundlePatches(
@@ -913,6 +1080,7 @@ private fun App() {
                                         onOpenPatch = { patch ->
                                             patchView = PatchView(patch, open)
                                         },
+                                        listState = bundlesListState,
                                     )
                                 }
                             }
@@ -1048,12 +1216,25 @@ private fun BundleFilterRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!packageLabel.isNullOrBlank()) {
+        // The app filter chip slides in from the end of the row as the chip
+        // grows, instead of snapping the rest of the row sideways.
+        AnimatedVisibility(
+            visible = !packageLabel.isNullOrBlank(),
+            enter = expandHorizontally(
+                animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                expandFrom = Alignment.End,
+            ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+            exit = shrinkHorizontally(
+                animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                shrinkTowards = Alignment.End,
+            ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+            label = "package-filter",
+        ) {
             FilterChip(
                 selected = true,
                 onClick = onClearPackage,
                 label = {
-                    Text(packageLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(packageLabel.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
                 trailingIcon = {
                     Icon(
@@ -1091,13 +1272,12 @@ private fun BundleFilterRow(
 private fun AppsPane(
     state: Loadable<CatalogApp>,
     query: String,
-    hasMore: Boolean,
-    loadingMore: Boolean,
-    moreFailed: Boolean,
-    onLoadMore: () -> Unit,
     onRetry: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenApp: (CatalogApp) -> Unit,
+    onLoadMore: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
+    loadingMore: Boolean = false,
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = true)
@@ -1121,12 +1301,11 @@ private fun AppsPane(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     AppList(
                         apps = apps,
-                        hasMore = hasMore,
-                        loadingMore = loadingMore,
-                        moreFailed = moreFailed,
-                        onLoadMore = onLoadMore,
                         onOpen = onOpenApp,
+                        onLoadMore = onLoadMore,
                         modifier = Modifier.widthIn(max = PageMaxWidth).fillMaxSize(),
+                        listState = listState,
+                        loadingMore = loadingMore,
                     )
                 }
             }
@@ -1155,6 +1334,9 @@ private fun BundlePane(
     pkg: String = "",
     onRetryPatches: () -> Unit = onRetry,
     onOpenPatch: (Patch) -> Unit = {},
+    onLoadMore: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
+    loadingMore: Boolean = false,
 ) {
     when (state) {
         Loadable.Loading -> LoadingList(withIcon = false, modifier = modifier)
@@ -1209,7 +1391,10 @@ private fun BundlePane(
                     onToggle = onOpen,
                     onRetry = onRetryPatches,
                     onOpenPatch = onOpenPatch,
+                    onLoadMore = onLoadMore,
+                    loadingMore = loadingMore,
                     modifier = modifier,
+                    listState = listState,
                 )
             } else {
                 BundleList(
@@ -1493,75 +1678,75 @@ private fun BundleHeader(
 @Composable
 private fun AppList(
     apps: List<CatalogApp>,
-    hasMore: Boolean,
-    loadingMore: Boolean,
-    moreFailed: Boolean,
-    onLoadMore: () -> Unit,
     onOpen: (CatalogApp) -> Unit,
+    onLoadMore: () -> Unit,
     modifier: Modifier,
+    listState: LazyListState = rememberLazyListState(),
+    loadingMore: Boolean = false,
 ) {
+    // The next page is requested two screens early, so the rows are already
+    // there when the finger reaches them.
+    LazyEffect(listState) { onLoadMore() }
     LazyColumn(
-        modifier,
+        state = listState,
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         itemsIndexed(apps, key = { _, app -> app.pkg }) { index, app ->
-            SegmentedListItem(
-                onClick = { onOpen(app) },
-                shapes = ListItemDefaults.segmentedShapes(index, apps.size),
-                colors = ListItemDefaults.segmentedColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ),
-                leadingContent = { AppIcon(app.name, app.iconUrl) },
-                supportingContent = {
+            // Streamed pages land one page at a time; the row slides and fades
+            // in with a spring instead of popping, and reflows when a page
+            // above it arrives.
+            Column(
+                itemSpring(),
+            ) {
+                SegmentedListItem(
+                    onClick = { onOpen(app) },
+                    shapes = ListItemDefaults.segmentedShapes(index, apps.size),
+                    colors = ListItemDefaults.segmentedColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ),
+                    leadingContent = { AppIcon(app.name, app.iconUrl) },
+                    supportingContent = {
+                        Text(
+                            app.pkg,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingContent = {
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                formatCount(app.patchCount),
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                noun(app.patchCount, "patch", "patches"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                ) {
                     Text(
-                        app.pkg,
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
+                        app.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                },
-                trailingContent = {
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            formatCount(app.patchCount),
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            noun(app.patchCount, "patch", "patches"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-            ) {
-                Text(
-                    app.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.height(SegmentGap))
-        }
-        if (hasMore) {
-            item(key = "apps-more") {
-                Box(
-                    Modifier.fillMaxWidth().padding(vertical = 20.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (moreFailed) {
-                        FilledTonalButton(onClick = onLoadMore) { Text("Retry") }
-                    } else {
-                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                        LaunchedEffect(apps.size) {
-                            if (!loadingMore) onLoadMore()
-                        }
-                    }
                 }
+                Spacer(Modifier.height(SegmentGap))
+            }
+        }
+        // Only while a page is in flight: a spinner that never stops reads as
+        // broken, not as progress.
+        if (loadingMore) {
+            item(key = "apps:more") {
+                LoadingMoreRow(label = false)
             }
         }
     }
@@ -1577,7 +1762,10 @@ private fun BundleAccordionList(
     onToggle: (Bundle) -> Unit,
     onRetry: () -> Unit,
     onOpenPatch: (Patch) -> Unit,
+    onLoadMore: () -> Unit = {},
+    loadingMore: Boolean = false,
     modifier: Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val topShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     val bottomShape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
@@ -1589,17 +1777,19 @@ private fun BundleAccordionList(
         hoveredShape = topShape,
         draggedShape = topShape,
     )
+    LazyEffect(listState) { onLoadMore() }
     LazyColumn(
-        modifier,
+        state = listState,
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         bundles.forEachIndexed { index, bundle ->
             val expanded = expandedId == bundle.id
+            // Header and content are separate items so the patch rows stay
+            // virtualized; a bundle with 2337 patches must not compose them all
+            // when it opens.
             item(key = "bundle:${bundle.id}") {
-                Column {
-                    // One continuous card: the expansion is inside the same
-                    // item, so opening it grows the card instead of popping
-                    // separate rows into the list.
+                Column(itemSpring()) {
                     val chevron by animateFloatAsState(
                         targetValue = if (expanded) 180f else 0f,
                         animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
@@ -1638,42 +1828,196 @@ private fun BundleAccordionList(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    AnimatedVisibility(
-                        visible = expanded,
-                        enter = expandVertically(
-                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                        ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
-                        exit = shrinkVertically(
-                            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
-                        ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
-                        label = "expansion",
-                    ) {
-                        Column {
-                            val rows = (state as? Loadable.Ready)?.page?.items.orEmpty()
-                            BundleExpansion(
-                                bundle = bundle,
-                                state = state,
-                                refreshing = refreshing,
-                                pkg = pkg,
-                                onRetry = onRetry,
-                                bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+                }
+            }
+            // The block is keyed by the bundle and stays in the list while it
+            // collapses, so shrinkVertically can play. Sheet content is capped
+            // to one screen so opening a 2337-patch bundle does not lay out a
+            // 200,000 dp row.
+            item(key = "bundle:${bundle.id}:sheet") {
+                ExpandSheet(
+                    expanded = expanded,
+                    bundle = bundle,
+                    state = state,
+                    refreshing = refreshing,
+                    pkg = pkg,
+                    onRetry = onRetry,
+                    onOpenPatch = onOpenPatch,
+                    bottomShape = bottomShape,
+                    modifier = itemSpring(),
+                )
+            }
+            item(key = "bundle:${bundle.id}:gap") {
+                Spacer(Modifier.height(SegmentGap))
+            }
+        }
+        if (loadingMore) {
+            item(key = "bundles:more") {
+                LoadingMoreRow()
+            }
+        }
+    }
+}
+
+/** One bundle's open content: summary, patch rows, and the close animation. */
+@Composable
+private fun ExpandSheet(
+    expanded: Boolean,
+    bundle: Bundle,
+    state: Loadable<Patch>,
+    refreshing: Boolean,
+    pkg: String,
+    onRetry: () -> Unit,
+    onOpenPatch: (Patch) -> Unit,
+    bottomShape: Shape,
+    modifier: Modifier = Modifier,
+) {
+    val rows = if (state is Loadable.Ready) state.page.items else emptyList()
+    // Opening a bundle is a quick peek, so only the first screen is drawn at
+    // once. The extra rows stay one tap away instead of being silently cut.
+    var showAll by remember(bundle.id) { mutableStateOf(false) }
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(
+            animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+            expandFrom = Alignment.Top,
+        ) + fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+        exit = shrinkVertically(
+            animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+            shrinkTowards = Alignment.Top,
+        ) + fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+        label = "bundle-sheet",
+    ) {
+        Column(modifier.fillMaxWidth()) {
+            BundleExpansion(
+                bundle = bundle,
+                state = state,
+                refreshing = refreshing,
+                pkg = pkg,
+                onRetry = onRetry,
+                bottomShape = if (rows.isEmpty()) bottomShape else RectangleShape,
+            )
+            val capped = rows.take(PATCH_PREVIEW)
+            // A bundle can list thousands of patches; drawing only the first
+            // screen keeps the open instant and stops the layout from blowing
+            // up. The rest is never lost: one tap reveals every row.
+            if (showAll && rows.size > PATCH_PREVIEW) {
+                // Full mode swaps the plain column for a nested lazy list. The
+                // rows keep their own scroll, so thousands of patches stay
+                // virtualized and the sheet never grows past one screen.
+                LazyColumn(Modifier.fillMaxWidth().height(420.dp)) {
+                    itemsIndexed(rows) { index, patch ->
+                        Column(Modifier.animateItem(
+                            fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+                            placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                            fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                        )) {
+                            PatchRow(
+                                patch = patch,
+                                showApp = pkg.isBlank(),
+                                shape = if (index == rows.lastIndex) bottomShape else RectangleShape,
+                                onClick = { onOpenPatch(patch) },
                             )
-                            rows.forEachIndexed { i, patch ->
-                                PatchRow(
-                                    patch = patch,
-                                    showApp = pkg.isBlank(),
-                                    shape = if (i == rows.lastIndex) bottomShape else RectangleShape,
-                                    onClick = { onOpenPatch(patch) },
-                                )
-                            }
                         }
                     }
-                    Spacer(Modifier.height(SegmentGap))
+                }
+            } else {
+                capped.forEachIndexed { i, patch ->
+                    PatchRow(
+                        patch = patch,
+                        showApp = pkg.isBlank(),
+                        shape = if (i == capped.lastIndex && rows.size <= PATCH_PREVIEW) {
+                            bottomShape
+                        } else {
+                            RectangleShape
+                        },
+                        onClick = { onOpenPatch(patch) },
+                    )
+                }
+                val hidden = rows.size - capped.size
+                if (hidden > 0) {
+                    // The registry says how many a bundle holds. The fetched
+                    // rows can be fewer (the patch call pages), so never claim
+                    // fewer than the real count.
+                    val total = maxOf(bundle.patches, rows.size)
+                    TextButton(
+                        onClick = { showAll = true },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        Text(
+                            "Show all " + formatCount(total) + " patches",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+/**
+ * A quiet row that says more is coming. Bundles show the bar plus a label;
+ * apps only the spinner, which is enough and stays out of the way.
+ */
+@Composable
+private fun LoadingMoreRow(label: Boolean = true) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (label) {
+            LinearProgressIndicator(Modifier.width(72.dp).height(2.dp))
+            Spacer(Modifier.width(12.dp))
+            Text(
+                "Loading more…",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        }
+    }
+}
+
+/**
+ * Calls [onEnd] when the last visible row reaches within [threshold] of the
+ * list end. It reads [LazyListState.layoutInfo.totalItemsCount] so it stays
+ * correct for lists that interleave extra items (the accordion adds a sheet
+ * and a gap per bundle). The predicate only flips when the user actually
+ * nears the bottom, so a long scroll costs nothing until then.
+ */
+@Composable
+private fun LazyEffect(
+    state: LazyListState,
+    threshold: Int = 20,
+    onEnd: () -> Unit,
+) {
+    val reached by remember(state) {
+        derivedStateOf {
+            val info = state.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf false
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last >= 0 && total - last <= threshold
+        }
+    }
+    // Keyed on the item count too: if a page fails, `reached` never flips back
+    // to false, so without this the bottom would never retry.
+    LaunchedEffect(reached, state.layoutInfo.totalItemsCount) {
+        if (reached) onEnd()
+    }
+}
+
+/** Rows follow the Material springs: they slide and fade, never pop. */
+@Composable
+private fun LazyItemScope.itemSpring(): Modifier = Modifier.animateItem(
+    fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+    placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+    fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+)
 
 @Composable
 private fun BundleExpansion(
@@ -1829,57 +2173,61 @@ private fun BundleList(
     ) {
         itemsIndexed(bundles, key = { _, bundle -> bundle.id }) { index, bundle ->
             val selected = bundle.id == selectedId
-            SegmentedListItem(
-                onClick = { onClick(bundle) },
-                shapes = ListItemDefaults.segmentedShapes(index, bundles.size),
-                colors = ListItemDefaults.segmentedColors(
-                    containerColor = if (selected) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                ),
-                leadingContent = { AppIcon(bundle.source, bundle.iconUrl) },
-                supportingContent = {
-                    Text(
-                        countText(bundle.patches, "patch", "patches"),
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                trailingContent = {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+            Column(
+                itemSpring(),
+            ) {
+                SegmentedListItem(
+                    onClick = { onClick(bundle) },
+                    shapes = ListItemDefaults.segmentedShapes(index, bundles.size),
+                    colors = ListItemDefaults.segmentedColors(
+                        containerColor = if (selected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                    ),
+                    leadingContent = { AppIcon(bundle.source, bundle.iconUrl) },
+                    supportingContent = {
                         Text(
-                            bundle.version,
+                            countText(bundle.patches, "patch", "patches"),
                             fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (selected) {
-                            Icon(
-                                Icons.Filled.Check,
-                                contentDescription = "Selected",
-                                modifier = Modifier.size(16.dp),
+                    },
+                    trailingContent = {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                bundle.version,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            if (selected) {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = "Selected",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
-                    }
-                },
-            ) {
-                Text(
-                    bundle.source,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                    },
+                ) {
+                    Text(
+                        bundle.source,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(SegmentGap))
             }
-            Spacer(Modifier.height(SegmentGap))
         }
     }
 }
@@ -1896,23 +2244,27 @@ private fun PatchFeed(
     ) {
         // Index in the key: a bundle lists one patch name once per app.
         itemsIndexed(patches, key = { index, patch -> index.toString() }) { index, patch ->
-            SegmentedListItem(
-                onClick = { onOpen(patch) },
-                shapes = ListItemDefaults.segmentedShapes(index, patches.size),
-                colors = ListItemDefaults.segmentedColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                ),
-                supportingContent = { PatchSupporting(patch) },
+            Column(
+                itemSpring(),
             ) {
-                Text(
-                    patch.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                SegmentedListItem(
+                    onClick = { onOpen(patch) },
+                    shapes = ListItemDefaults.segmentedShapes(index, patches.size),
+                    colors = ListItemDefaults.segmentedColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                    supportingContent = { PatchSupporting(patch) },
+                ) {
+                    Text(
+                        patch.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(SegmentGap))
             }
-            Spacer(Modifier.height(SegmentGap))
         }
     }
 }
@@ -1952,6 +2304,7 @@ private fun PageHeader(
     showRefresh: Boolean = true,
     brand: Boolean = false,
 ) {
+    val subtitleFade = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
     Surface(color = MaterialTheme.colorScheme.surface) {
         Row(
             modifier = Modifier
@@ -2002,26 +2355,44 @@ private fun PageHeader(
                             )
                         }
                     } else {
-                        Text(
-                            title,
-                            style = if (onBack == null) {
-                                MaterialTheme.typography.headlineMedium
-                            } else {
-                                MaterialTheme.typography.titleLarge
-                            },
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        // Opening an app replaces the title; fade instead of
+                        // swapping the glyphs in one frame.
+                        Crossfade(
+                            targetState = title,
+                            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                            label = "title",
+                        ) { text ->
+                            Text(
+                                text,
+                                style = if (onBack == null) {
+                                    MaterialTheme.typography.headlineMedium
+                                } else {
+                                    MaterialTheme.typography.titleLarge
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    // The subtitle counts a list and empties on detail screens.
+                    // Fade it like the title so it never pops between screens.
+                    Crossfade(
+                        targetState = subtitle,
+                        animationSpec = subtitleFade,
+                        label = "subtitle",
+                    ) { text ->
+                        if (text.isNotBlank()) {
+                            Text(
+                                text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Spacer(Modifier.height(0.dp))
+                        }
                     }
                 }
                 if (showRefresh) {
@@ -2071,19 +2442,35 @@ private fun HeaderAppIdentity(
 
 @Composable
 private fun RefreshAction(refreshing: Boolean, onRefresh: () -> Unit) {
-    Crossfade(
-        targetState = refreshing,
-        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-        label = "refresh",
-    ) { busy ->
-        if (busy) {
-            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
+    // The refresh glyph keeps turning while a refresh is in flight instead of
+    // being swapped for a spinner, so the control reads as one object working.
+    // The transition only exists while busy: an idle app must not keep a clock
+    // running for an invisible animation.
+    // Stays enabled: a disabled IconButton draws the glyph dimmed, which reads
+    // as broken exactly when it is supposed to look busy. Taps are ignored.
+    IconButton(onClick = { if (!refreshing) onRefresh() }) {
+        if (refreshing) {
+            val spin = rememberInfiniteTransition(label = "refresh-spin")
+            val angle by spin.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 900
+                        0f at 0
+                        360f at 900
+                    },
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "refresh-angle",
+            )
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = "Refresh catalog",
+                modifier = Modifier.rotate(angle),
+            )
         } else {
-            IconButton(onClick = onRefresh) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
-            }
+            Icon(Icons.Filled.Refresh, contentDescription = "Refresh catalog")
         }
     }
 }
@@ -2248,14 +2635,13 @@ private fun AppIcon(
     size: Dp = 44.dp,
     corner: Dp = 12.dp,
 ) {
-    var bitmap by remember(url) { mutableStateOf(AppIconCache.get(url)) }
+    val context = LocalContext.current
+    var bitmap by remember(url) { mutableStateOf(IconStore.cached(url)) }
     LaunchedEffect(url) {
-        if (bitmap == null && url.isNotBlank()) {
-            // Finish and cache the download even if the row leaves the screen
-            // mid-flight, so scrolling back never restarts it.
-            bitmap = withContext(Dispatchers.IO + NonCancellable) {
-                downloadIcon(url)?.also { AppIconCache.put(url, it) }
-            }
+        if (bitmap == null) {
+            // IconStore keeps the download in flight across a fast scroll, so
+            // coming back to the row never restarts it.
+            bitmap = IconStore.get(context, url)
         }
     }
     Surface(
@@ -2263,6 +2649,8 @@ private fun AppIcon(
         shape = RoundedCornerShape(corner),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
+        // The downloaded icon fades in over the placeholder letter, so the row
+        // does not flash as the image arrives.
         Crossfade(
             targetState = bitmap,
             animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
@@ -2292,39 +2680,3 @@ private fun AppIcon(
     }
 }
 
-private fun downloadIcon(raw: String): ImageBitmap? {
-    val connection = try {
-        (URL(raw).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 10_000
-            setRequestProperty("User-Agent", "patchdroid/0.2")
-        }
-    } catch (_: Exception) {
-        return null
-    }
-    return try {
-        val original = connection.inputStream.use { BitmapFactory.decodeStream(it) } ?: return null
-        // One pass: no crop rectangle to place wrong when EXIF rotation
-        // swaps width and height. Fractional values keep the aspect ratio.
-        val scaled = if (maxOf(original.width, original.height) > 128) {
-            val factor = 128f / maxOf(original.width, original.height)
-            Bitmap.createScaledBitmap(
-                original,
-                maxOf(1, (original.width * factor).toInt()),
-                maxOf(1, (original.height * factor).toInt()),
-                true,
-            )
-        } else {
-            original
-        }
-        val image = scaled.asImageBitmap()
-        // Icons already at 128 px or less are returned as-is; recycling that
-        // bitmap would crash the next draw.
-        if (scaled !== original) original.recycle()
-        image
-    } catch (_: Exception) {
-        null
-    } finally {
-        connection.disconnect()
-    }
-}
